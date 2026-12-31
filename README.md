@@ -1,5 +1,9 @@
 # spade (Blood)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/spade@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) port of [`spade 2.15.1`](https://github.com/Stoeoef/spade) — 2D Delaunay triangulation, Constrained Delaunay Triangulation (CDT), Voronoi dual extraction, exact Shewchuk adaptive-precision geometric predicates (`orient2d` and `incircle`), flat-arena DCEL half-edge mesh, walk-and-locate point location, nearest-neighbor lookup, vertex removal, and barycentric + Sibson natural-neighbor interpolation.
 
 - **100% pure Blood:** `caps: []`, `0 unsafe`, `0` external dependencies (`std` only)
@@ -96,6 +100,27 @@ blood check
 blood lint
 blood test --engine vm
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `spade` 2.15.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`16922519182804840173`), ABBA interleaving, and `5×` liveness gates. Full harness and all 340 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Workload — `335-spade` (Blood `spade` vs Rust `spade = "=2.15.1"`)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 1.671 ms/call | 0.749 ms/call | Rust 2.23× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2172 KiB | 2436 KiB | -11% |
+| **Native ELF binary** (stripped release) | 213.0 KiB | 470.1 KiB | -55% |
+| **Release build time** (cold) | 2.4s | 6.2s | 2.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.839 ms/call | 0.946 ms/call | Rust 1.94× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 74.0 KiB / **28.0 KiB** | 166.5 KiB / 55.9 KiB | -50% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 42.5 KiB / **20.5 KiB** | 123.8 KiB / 49.7 KiB | -59% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0` (2.33s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads **2.23×** natively (`1.671 ms` vs `0.749 ms`) and Rust leads **1.94×** in WASM32 (-59% `Oz` gz), with `0 unsafe`, `caps: []`, -55% native ELF, and -11% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
