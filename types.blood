@@ -1,0 +1,369 @@
+/// Core geometric primitives, compact handle types, errors, and validation for `spade`.
+namespace spade
+
+/// Smallest allowed non-zero absolute coordinate (`2^-142`), preventing underflow in exact
+/// Shewchuk geometric predicates.
+pub const MIN_ALLOWED_VALUE: f64 = 1.793662034335766e-43
+
+/// Largest allowed absolute coordinate (`2^201`), preventing overflow in exact Shewchuk
+/// geometric predicates.
+pub const MAX_ALLOWED_VALUE: f64 = 3.2138760885179806e60
+
+/// Sentinel for missing optional handle indices inside the flat-arena DCEL.
+pub const NO_HANDLE: u32 = 0xffff_ffffu32
+
+/// Handle representing the single infinite outer face (index 0).
+pub const OUTER_FACE: FaceHandle = FaceHandle { idx: 0u32 }
+
+/// Error returned when a coordinate violates the numeric bounds required for exact predicates.
+@derive(Copy, std.Eq, std.Show)
+pub enum InsertionError {
+    /// Non-zero coordinate with `|v| < MIN_ALLOWED_VALUE`.
+    TooSmall,
+    /// Coordinate with `|v| > MAX_ALLOWED_VALUE` (including `±infinity`).
+    TooLarge,
+    /// Coordinate is `NaN`.
+    Nan,
+}
+
+/// Error returned by Constrained Delaunay Triangulation operations when a constraint cannot be
+/// added due to an intersection or invalid handle.
+@derive(Copy, std.Eq, std.Show)
+pub enum CdtError {
+    /// New constraint edge strictly intersects an existing constraint edge.
+    IntersectsConstraint,
+    /// Vertex handle is out of bounds.
+    InvalidHandle,
+}
+
+/// A two-dimensional Cartesian point with `f64` coordinates.
+@derive(Copy, std.Eq, std.Show)
+pub struct Point2 {
+    pub x: f64,
+    pub y: f64,
+}
+
+@inline
+pub fn Point2.new(x: f64, y: f64) -> Point2 {
+    Point2 { x: x, y: y }
+}
+
+@inline
+pub fn Point2.origin() -> Point2 {
+    Point2 { x: 0.0, y: 0.0 }
+}
+
+@inline
+pub fn Point2.add(p: Point2, other: Point2) -> Point2 {
+    Point2 { x: p.x + other.x, y: p.y + other.y }
+}
+
+@inline
+pub fn Point2.sub(p: Point2, other: Point2) -> Point2 {
+    Point2 { x: p.x - other.x, y: p.y - other.y }
+}
+
+@inline
+pub fn Point2.mul(p: Point2, factor: f64) -> Point2 {
+    Point2 { x: p.x * factor, y: p.y * factor }
+}
+
+@inline
+pub fn Point2.dot(p: Point2, other: Point2) -> f64 {
+    p.x * other.x + p.y * other.y
+}
+
+@inline
+pub fn Point2.length2(p: Point2) -> f64 {
+    p.x * p.x + p.y * p.y
+}
+
+@inline
+pub fn Point2.distance_2(p: Point2, other: Point2) -> f64 {
+    let dx: f64 = p.x - other.x
+    let dy: f64 = p.y - other.y
+    dx * dx + dy * dy
+}
+
+/// Validates a single coordinate against `MIN_ALLOWED_VALUE` and `MAX_ALLOWED_VALUE`.
+@inline
+pub fn validate_coordinate(value: f64) fails { InsertionError } {
+    if value.is_nan() {
+        fail InsertionError.Nan
+    }
+    let av: f64 = value.abs()
+    if av < MIN_ALLOWED_VALUE && value != 0.0 {
+        fail InsertionError.TooSmall
+    }
+    if av > MAX_ALLOWED_VALUE {
+        fail InsertionError.TooLarge
+    }
+}
+
+/// Validates both coordinates of a `Point2`.
+@inline
+pub fn validate_point(p: Point2) fails { InsertionError } {
+    validate_coordinate(p.x)?
+    validate_coordinate(p.y)?
+}
+
+/// Clamps underflowing non-zero coordinates (`|v| < MIN_ALLOWED_VALUE`) to `0.0`.
+@inline
+pub fn mitigate_underflow_coord(value: f64) -> f64 {
+    if value != 0.0 && value.abs() < MIN_ALLOWED_VALUE {
+        0.0
+    } else {
+        value
+    }
+}
+
+/// Mitigates underflow on both coordinates of a `Point2`.
+@inline
+pub fn mitigate_underflow(p: Point2) -> Point2 {
+    Point2 {
+        x: mitigate_underflow_coord(p.x),
+        y: mitigate_underflow_coord(p.y),
+    }
+}
+
+/// Exact classification of a query point relative to an oriented line `p1 -> p2`.
+@derive(Copy, std.Show)
+pub struct LineSideInfo {
+    pub signed_side: f64,
+}
+
+@inline
+pub fn LineSideInfo.from_determinant(s: f64) -> LineSideInfo {
+    LineSideInfo { signed_side: s }
+}
+
+@inline
+pub fn LineSideInfo.is_on_left_side(info: LineSideInfo) -> bool {
+    info.signed_side > 0.0
+}
+
+@inline
+pub fn LineSideInfo.is_on_right_side(info: LineSideInfo) -> bool {
+    info.signed_side < 0.0
+}
+
+@inline
+pub fn LineSideInfo.is_on_left_side_or_on_line(info: LineSideInfo) -> bool {
+    info.signed_side >= 0.0
+}
+
+@inline
+pub fn LineSideInfo.is_on_right_side_or_on_line(info: LineSideInfo) -> bool {
+    info.signed_side <= 0.0
+}
+
+@inline
+pub fn LineSideInfo.is_on_line(info: LineSideInfo) -> bool {
+    info.signed_side == 0.0
+}
+
+@inline
+pub fn LineSideInfo.reversed(info: LineSideInfo) -> LineSideInfo {
+    LineSideInfo { signed_side: -info.signed_side }
+}
+
+@inline
+pub fn LineSideInfo.same_side(info: LineSideInfo, other: LineSideInfo) -> bool {
+    if info.is_on_line() || other.is_on_line() {
+        info.is_on_line() && other.is_on_line()
+    } else {
+        info.is_on_right_side() == other.is_on_right_side()
+    }
+}
+
+/// Projection of a point onto a directed edge.
+@derive(Copy, std.Eq, std.Show)
+pub struct PointProjection {
+    pub factor: f64,
+    pub length_2: f64,
+}
+
+@inline
+pub fn PointProjection.new(factor: f64, length_2: f64) -> PointProjection {
+    PointProjection { factor: factor, length_2: length_2 }
+}
+
+@inline
+pub fn PointProjection.is_before_edge(proj: PointProjection) -> bool {
+    proj.factor < 0.0
+}
+
+@inline
+pub fn PointProjection.is_behind_edge(proj: PointProjection) -> bool {
+    proj.factor > proj.length_2
+}
+
+@inline
+pub fn PointProjection.is_on_edge(proj: PointProjection) -> bool {
+    !proj.is_before_edge() && !proj.is_behind_edge()
+}
+
+@inline
+pub fn PointProjection.reversed(proj: PointProjection) -> PointProjection {
+    PointProjection { factor: proj.length_2 - proj.factor, length_2: proj.length_2 }
+}
+
+@inline
+pub fn PointProjection.relative_position(proj: PointProjection) -> f64 {
+    if proj.length_2 >= 0.0 {
+        proj.factor / proj.length_2
+    } else {
+        let l: f64 = -proj.length_2
+        let f: f64 = -proj.factor
+        (l - f) / l
+    }
+}
+
+/// Compact `u32` handle identifying a vertex in the flat-arena DCEL.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct VertexHandle {
+    pub idx: u32,
+}
+
+@inline
+pub fn VertexHandle.new(idx: u32) -> VertexHandle {
+    VertexHandle { idx: idx }
+}
+
+@inline
+pub fn VertexHandle.index(h: VertexHandle) -> u64 {
+    h.idx.to_u64()
+}
+
+/// Compact `u32` handle identifying a directed half-edge (`edge_idx << 1 | side`).
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct DirectedEdgeHandle {
+    pub idx: u32,
+}
+
+@inline
+pub fn DirectedEdgeHandle.new(idx: u32) -> DirectedEdgeHandle {
+    DirectedEdgeHandle { idx: idx }
+}
+
+@inline
+pub fn DirectedEdgeHandle.new_normalized(undirected_idx: u32) -> DirectedEdgeHandle {
+    DirectedEdgeHandle { idx: undirected_idx << 1u32 }
+}
+
+@inline
+pub fn DirectedEdgeHandle.index(h: DirectedEdgeHandle) -> u64 {
+    h.idx.to_u64()
+}
+
+@inline
+pub fn DirectedEdgeHandle.is_normalized(h: DirectedEdgeHandle) -> bool {
+    (h.idx & 1u32) == 0u32
+}
+
+@inline
+pub fn DirectedEdgeHandle.rev(h: DirectedEdgeHandle) -> DirectedEdgeHandle {
+    DirectedEdgeHandle { idx: h.idx ^ 1u32 }
+}
+
+@inline
+pub fn DirectedEdgeHandle.as_undirected(h: DirectedEdgeHandle) -> UndirectedEdgeHandle {
+    UndirectedEdgeHandle { idx: h.idx >> 1u32 }
+}
+
+/// Compact `u32` handle identifying an undirected edge.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct UndirectedEdgeHandle {
+    pub idx: u32,
+}
+
+@inline
+pub fn UndirectedEdgeHandle.new(idx: u32) -> UndirectedEdgeHandle {
+    UndirectedEdgeHandle { idx: idx }
+}
+
+@inline
+pub fn UndirectedEdgeHandle.index(h: UndirectedEdgeHandle) -> u64 {
+    h.idx.to_u64()
+}
+
+@inline
+pub fn UndirectedEdgeHandle.as_directed(h: UndirectedEdgeHandle) -> DirectedEdgeHandle {
+    DirectedEdgeHandle { idx: h.idx << 1u32 }
+}
+
+@inline
+pub fn UndirectedEdgeHandle.rev_directed(h: UndirectedEdgeHandle) -> DirectedEdgeHandle {
+    DirectedEdgeHandle { idx: (h.idx << 1u32) | 1u32 }
+}
+
+/// Compact `u32` handle identifying a face (`0` is `OUTER_FACE`, `>= 1` are inner triangles).
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct FaceHandle {
+    pub idx: u32,
+}
+
+@inline
+pub fn FaceHandle.new(idx: u32) -> FaceHandle {
+    FaceHandle { idx: idx }
+}
+
+@inline
+pub fn FaceHandle.index(h: FaceHandle) -> u64 {
+    h.idx.to_u64()
+}
+
+@inline
+pub fn FaceHandle.is_outer(h: FaceHandle) -> bool {
+    h.idx == 0u32
+}
+
+@inline
+pub fn FaceHandle.is_inner(h: FaceHandle) -> bool {
+    h.idx != 0u32
+}
+
+/// Classification returned by point location (`locate` / `locate_with_hint`).
+@derive(Copy, std.Eq, std.Show)
+pub enum PositionInTriangulation {
+    /// Point lies exactly on an existing vertex.
+    OnVertex(VertexHandle),
+    /// Point lies strictly on an edge between two vertices.
+    OnEdge(DirectedEdgeHandle),
+    /// Point lies strictly inside an inner triangle face.
+    OnFace(FaceHandle),
+    /// Point lies outside the convex hull; handle is a hull edge with the point on its left.
+    OutsideOfConvexHull(DirectedEdgeHandle),
+    /// Triangulation has 0 vertices, or 1 vertex at a different position.
+    NoTriangulation,
+}
+
+/// Fixed-size zero-allocation barycentric weight result (0, 1, 2, or 3 vertex-weight pairs).
+@derive(Copy, std.Show)
+pub struct BarycentricWeights {
+    pub len: u8,
+    pub v0: VertexHandle,
+    pub v1: VertexHandle,
+    pub v2: VertexHandle,
+    pub w0: f64,
+    pub w1: f64,
+    pub w2: f64,
+}
+
+@inline
+pub fn BarycentricWeights.empty() -> BarycentricWeights {
+    BarycentricWeights {
+        len: 0u8,
+        v0: VertexHandle.new(0u32),
+        v1: VertexHandle.new(0u32),
+        v2: VertexHandle.new(0u32),
+        w0: 0.0,
+        w1: 0.0,
+        w2: 0.0,
+    }
+}
+
+@inline
+pub fn BarycentricWeights.is_empty(bw: BarycentricWeights) -> bool {
+    bw.len == 0u8
+}

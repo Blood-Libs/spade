@@ -1,0 +1,357 @@
+/// Shewchuk's exact adaptive-precision floating-point geometric predicates (`orient2d`, `incircle`)
+/// plus geometry math helpers. Strictly zero heap allocations (stack-only expansion arrays).
+namespace spade
+
+/// IEEE-754 binary64 unit roundoff `2^-53` (`1.1102230246251565e-16`).
+priv const SHEWCHUK_EPSILON: f64 = 1.1102230246251565e-16
+
+/// Dekker splitter `2^27 + 1` (`134217729.0`) for exact `f64` two-product without FMA.
+priv const SPLITTER: f64 = 134217729.0
+
+priv const RESULTERRBOUND: f64 = (3.0 + 8.0 * SHEWCHUK_EPSILON) * SHEWCHUK_EPSILON
+priv const CCWERRBOUND_A: f64 = (3.0 + 16.0 * SHEWCHUK_EPSILON) * SHEWCHUK_EPSILON
+priv const CCWERRBOUND_B: f64 = (2.0 + 12.0 * SHEWCHUK_EPSILON) * SHEWCHUK_EPSILON
+priv const CCWERRBOUND_C: f64 = (9.0 + 64.0 * SHEWCHUK_EPSILON) * SHEWCHUK_EPSILON * SHEWCHUK_EPSILON
+priv const ICCERRBOUND_A: f64 = (10.0 + 96.0 * SHEWCHUK_EPSILON) * SHEWCHUK_EPSILON
+priv const ICCERRBOUND_B: f64 = (4.0 + 48.0 * SHEWCHUK_EPSILON) * SHEWCHUK_EPSILON
+priv const ICCERRBOUND_C: f64 = (44.0 + 576.0 * SHEWCHUK_EPSILON) * SHEWCHUK_EPSILON * SHEWCHUK_EPSILON
+
+@inline
+priv fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let x: f64 = a + b
+    let bvirt: f64 = x - a
+    let avirt: f64 = x - bvirt
+    let bround: f64 = b - bvirt
+    let around: f64 = a - avirt
+    (x, around + bround)
+}
+
+@inline
+priv fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let x: f64 = a - b
+    let bvirt: f64 = a - x
+    let avirt: f64 = x + bvirt
+    let bround: f64 = bvirt - b
+    let around: f64 = a - avirt
+    (x, around + bround)
+}
+
+@inline
+priv fn split(a: f64) -> (f64, f64) {
+    let c: f64 = SPLITTER * a
+    let abig: f64 = c - a
+    let ahi: f64 = c - abig
+    let alo: f64 = a - ahi
+    (ahi, alo)
+}
+
+@inline
+priv fn two_product(a: f64, b: f64) -> (f64, f64) {
+    let x: f64 = a * b
+    let (ahi, alo): (f64, f64) = split(a)
+    let (bhi, blo): (f64, f64) = split(b)
+    let err1: f64 = x - (ahi * bhi)
+    let err2: f64 = err1 - (alo * bhi)
+    let err3: f64 = err2 - (ahi * blo)
+    let y: f64 = (alo * blo) - err3
+    (x, y)
+}
+
+@inline
+priv fn two_product_presplit(a: f64, b: f64, bhi: f64, blo: f64) -> (f64, f64) {
+    let x: f64 = a * b
+    let (ahi, alo): (f64, f64) = split(a)
+    let err1: f64 = x - (ahi * bhi)
+    let err2: f64 = err1 - (alo * bhi)
+    let err3: f64 = err2 - (ahi * blo)
+    let y: f64 = (alo * blo) - err3
+    (x, y)
+}
+
+@inline
+priv fn two_one_diff(a1: f64, a0: f64, b: f64) -> (f64, f64, f64) {
+    let (i, x0): (f64, f64) = two_diff(a0, b)
+    let (x2, x1): (f64, f64) = two_sum(a1, i)
+    (x2, x1, x0)
+}
+
+@inline
+priv fn two_two_diff(a1: f64, a0: f64, b1: f64, b0: f64) -> [f64; 4] {
+    let (j, r0, x0): (f64, f64, f64) = two_one_diff(a1, a0, b0)
+    let (x3, x2, x1): (f64, f64, f64) = two_one_diff(j, r0, b1)
+    [x0, x1, x2, x3]
+}
+
+@inline
+priv fn two_one_sum(a1: f64, a0: f64, b: f64) -> (f64, f64, f64) {
+    let (i, x0): (f64, f64) = two_sum(a0, b)
+    let (x2, x1): (f64, f64) = two_sum(a1, i)
+    (x2, x1, x0)
+}
+
+@inline
+priv fn two_two_sum(a1: f64, a0: f64, b1: f64, b0: f64) -> [f64; 4] {
+    let (j, r0, x0): (f64, f64, f64) = two_one_sum(a1, a0, b0)
+    let (x3, x2, x1): (f64, f64, f64) = two_one_sum(j, r0, b1)
+    [x0, x1, x2, x3]
+}
+
+/// Sums the components of a non-overlapping expansion slice.
+priv fn estimate(e: [f64], elen: u64) -> f64 {
+    if elen == 0u64 {
+        return 0.0
+    }
+    let q: f64 = e[0u64]
+    let i: u64 = 1u64
+    while i < elen {
+        q = q + e[i]
+        i = i + 1u64
+    }
+    q
+}
+
+/// Merges two non-overlapping expansions `e[0..elen]` and `f[0..flen]` into `h`,
+/// eliminating zero components. Returns the output length.
+priv fn fast_expansion_sum_zeroelim(e: [f64], elen: u64, f: [f64], flen: u64, mut h: [f64]) -> u64 {
+    if elen == 0u64 {
+        let k: u64 = 0u64
+        while k < flen {
+            h[k] = f[k]
+            k = k + 1u64
+        }
+        return flen
+    }
+    if flen == 0u64 {
+        let k: u64 = 0u64
+        while k < elen {
+            h[k] = e[k]
+            k = k + 1u64
+        }
+        return elen
+    }
+
+    let ei: u64 = 0u64
+    let fi: u64 = 0u64
+    let hi: u64 = 0u64
+    let enow: f64 = e[0u64]
+    let fnow: f64 = f[0u64]
+    let q: f64 = 0.0
+    if (fnow > enow) == (fnow > -enow) {
+        q = enow
+        ei = 1u64
+        if ei < elen {
+            enow = e[ei]
+        }
+    } else {
+        q = fnow
+        fi = 1u64
+        if fi < flen {
+            fnow = f[fi]
+        }
+    }
+
+    if ei < elen && fi < flen {
+        let qnew: f64 = 0.0
+        let hh: f64 = 0.0
+        if (fnow > enow) == (fnow > -enow) {
+            let (qn, h0): (f64, f64) = two_sum(enow, q)
+            qnew = qn
+            hh = h0
+            ei = ei + 1u64
+            if ei < elen {
+                enow = e[ei]
+            }
+        } else {
+            let (qn, h0): (f64, f64) = two_sum(fnow, q)
+            qnew = qn
+            hh = h0
+            fi = fi + 1u64
+            if fi < flen {
+                fnow = f[fi]
+            }
+        }
+        q = qnew
+        if hh != 0.0 {
+            h[hi] = hh
+            hi = hi + 1u64
+        }
+        while ei < elen && fi < flen {
+            if (fnow > enow) == (fnow > -enow) {
+                let (qn, h0): (f64, f64) = two_sum(q, enow)
+                q = qn
+                hh = h0
+                ei = ei + 1u64
+                if ei < elen {
+                    enow = e[ei]
+                }
+            } else {
+                let (qn, h0): (f64, f64) = two_sum(q, fnow)
+                q = qn
+                hh = h0
+                fi = fi + 1u64
+                if fi < flen {
+                    fnow = f[fi]
+                }
+            }
+            if hh != 0.0 {
+                h[hi] = hh
+                hi = hi + 1u64
+            }
+        }
+    }
+
+    while ei < elen {
+        let (qn, hh): (f64, f64) = two_sum(q, enow)
+        q = qn
+        if hh != 0.0 {
+            h[hi] = hh
+            hi = hi + 1u64
+        }
+        ei = ei + 1u64
+        if ei < elen {
+            enow = e[ei]
+        }
+    }
+    while fi < flen {
+        let (qn, hh): (f64, f64) = two_sum(q, fnow)
+        q = qn
+        if hh != 0.0 {
+            h[hi] = hh
+            hi = hi + 1u64
+        }
+        fi = fi + 1u64
+        if fi < flen {
+            fnow = f[fi]
+        }
+    }
+    if q != 0.0 || hi == 0u64 {
+        h[hi] = q
+        hi = hi + 1u64
+    }
+    hi
+}
+
+/// Multiplies a non-overlapping expansion `e[0..elen]` by scalar `b`, writing into `h`.
+/// Returns the output length.
+priv fn scale_expansion_zeroelim(e: [f64], elen: u64, b: f64, mut h: [f64]) -> u64 {
+    if elen == 0u64 {
+        h[0u64] = 0.0
+        return 1u64
+    }
+    let (bhi, blo): (f64, f64) = split(b)
+    let (q0, hh0): (f64, f64) = two_product_presplit(e[0u64], b, bhi, blo)
+    let q: f64 = q0
+    let hi: u64 = 0u64
+    if hh0 != 0.0 {
+        h[hi] = hh0
+        hi = hi + 1u64
+    }
+    let ei: u64 = 1u64
+    while ei < elen {
+        let enow: f64 = e[ei]
+        let (p1, p0): (f64, f64) = two_product_presplit(enow, b, bhi, blo)
+        let (s, hh1): (f64, f64) = two_sum(q, p0)
+        if hh1 != 0.0 {
+            h[hi] = hh1
+            hi = hi + 1u64
+        }
+        let (qnew, hh2): (f64, f64) = two_sum(p1, s)
+        q = qnew
+        if hh2 != 0.0 {
+            h[hi] = hh2
+            hi = hi + 1u64
+        }
+        ei = ei + 1u64
+    }
+    if q != 0.0 || hi == 0u64 {
+        h[hi] = q
+        hi = hi + 1u64
+    }
+    hi
+}
+
+/// Exact adaptive-precision `orient2d` fallback (Stages B, C, D).
+priv fn orient2d_adapt(pa: Point2, pb: Point2, pc: Point2, detsum: f64) -> f64 {
+    let acx: f64 = pa.x - pc.x
+    let bcx: f64 = pb.x - pc.x
+    let acy: f64 = pa.y - pc.y
+    let bcy: f64 = pb.y - pc.y
+
+    let (detleft, detlefttail): (f64, f64) = two_product(acx, bcy)
+    let (detright, detrighttail): (f64, f64) = two_product(acy, bcx)
+    let b: [f64; 4] = two_two_diff(detleft, detlefttail, detright, detrighttail)
+
+    let det: f64 = estimate(b, 4u64)
+    let errbound_b: f64 = CCWERRBOUND_B * detsum
+    if det >= errbound_b || -det >= errbound_b {
+        return det
+    }
+
+    let (_, acxtail): (f64, f64) = two_diff(pa.x, pc.x)
+    let (_, bcxtail): (f64, f64) = two_diff(pb.x, pc.x)
+    let (_, acytail): (f64, f64) = two_diff(pa.y, pc.y)
+    let (_, bcytail): (f64, f64) = two_diff(pb.y, pc.y)
+
+    if acxtail == 0.0 && acytail == 0.0 && bcxtail == 0.0 && bcytail == 0.0 {
+        return det
+    }
+
+    let errbound_c: f64 = CCWERRBOUND_C * detsum + RESULTERRBOUND * det.abs()
+    det = det + ((acx * bcytail + bcy * acxtail) - (acy * bcxtail + bcx * acytail))
+    if det >= errbound_c || -det >= errbound_c {
+        return det
+    }
+
+    let (s1, s0): (f64, f64) = two_product(acxtail, bcy)
+    let (t1, t0): (f64, f64) = two_product(acytail, bcx)
+    let u0: [f64; 4] = two_two_diff(s1, s0, t1, t0)
+    let c1: [f64; 8] = [0.0; 8]
+    let c1len: u64 = fast_expansion_sum_zeroelim(b, 4u64, u0, 4u64, mut c1)
+
+    let (s3, s2): (f64, f64) = two_product(acx, bcytail)
+    let (t3, t2): (f64, f64) = two_product(acy, bcxtail)
+    let u1: [f64; 4] = two_two_diff(s3, s2, t3, t2)
+    let c2: [f64; 12] = [0.0; 12]
+    let c2len: u64 = fast_expansion_sum_zeroelim(c1, c1len, u1, 4u64, mut c2)
+
+    let (s5, s4): (f64, f64) = two_product(acxtail, bcytail)
+    let (t5, t4): (f64, f64) = two_product(acytail, bcxtail)
+    let u2: [f64; 4] = two_two_diff(s5, s4, t5, t4)
+    let d: [f64; 16] = [0.0; 16]
+    let dlen: u64 = fast_expansion_sum_zeroelim(c2, c2len, u2, 4u64, mut d)
+
+    d[dlen - 1u64]
+}
+
+/// Exact Shewchuk `orient2d(pa, pb, pc)`:
+/// - `> 0.0` if `(pa, pb, pc)` are strictly counterclockwise (`pc` is left of `pa -> pb`).
+/// - `< 0.0` if strictly clockwise (`pc` is right of `pa -> pb`).
+/// - `== 0.0` if collinear.
+@inline
+pub fn orient2d(pa: Point2, pb: Point2, pc: Point2) -> f64 {
+    let detleft: f64 = (pa.x - pc.x) * (pb.y - pc.y)
+    let detright: f64 = (pa.y - pc.y) * (pb.x - pc.x)
+    let det: f64 = detleft - detright
+
+    let detsum: f64 = if detleft > 0.0 {
+        if detright <= 0.0 {
+            return det
+        } else {
+            detleft + detright
+        }
+    } else if detleft < 0.0 {
+        if detright >= 0.0 {
+            return det
+        } else {
+            -detleft - detright
+        }
+    } else {
+        return det
+    }
+
+    let errbound: f64 = CCWERRBOUND_A * detsum
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+    orient2d_adapt(pa, pb, pc, detsum)
+}

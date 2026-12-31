@@ -1,0 +1,13 @@
+/// Pure Blood port of `spade 2.15.1`: 2D Delaunay triangulations, Constrained Delaunay
+/// Triangulations (CDT), Voronoi diagram dual extraction, exact Shewchuk adaptive-precision
+/// geometric predicates (`orient2d` & `incircle`), flat-arena DCEL half-edge mesh, walk-and-locate
+/// point location, nearest-neighbor lookup, convex hull iteration, vertex removal, and barycentric
+/// + Sibson natural-neighbor interpolation.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding
+/// `wasm32-unknown-unknown` compatible.
+Package {
+    name: "spade"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

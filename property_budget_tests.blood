@@ -1,0 +1,183 @@
+/// `@budget(max_heap_allocs: 0)` proofs for every hot-path query and predicate, plus
+/// `std.Tape` property/fuzz tests verifying Delaunay empty-circumcircle and Euler invariants.
+namespace spade
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_predicates() -> bool {
+    let a: Point2 = Point2.new(0.0, 0.0)
+    let b: Point2 = Point2.new(1.0, 0.0)
+    let c: Point2 = Point2.new(0.0, 1.0)
+    let d: Point2 = Point2.new(0.25, 0.25)
+
+    // Fast path
+    let o1: f64 = orient2d(a, b, c)
+    let i1: f64 = incircle(a, b, c, d)
+
+    // Exact Stage D near-collinear and cocircular paths (zero heap allocations!)
+    let ox: f64 = 1000000.3
+    let oy: f64 = 2000000.7
+    let o_exact: f64 = orient2d(Point2.new(0.1, 0.1), Point2.new(0.2, 0.2), Point2.new(0.3, 0.3))
+    let i_exact: f64 = incircle(
+        Point2.new(ox, oy),
+        Point2.new(ox + 1.0, oy),
+        Point2.new(ox + 1.0, oy + 1.0),
+        Point2.new(ox, oy + 1.0),
+    )
+
+    let ctr: Point2 = circumcenter(a, b, c)
+    o1 > 0.0 && i1 > 0.0 && o_exact == 0.0 && i_exact == 0.0 && ctr == Point2.new(0.5, 0.5)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mesh_queries(dt: DelaunayTriangulation, vals: [f64]) -> bool {
+    let q_in: Point2 = Point2.new(0.37, 0.41)
+    let q_out: Point2 = Point2.new(5.0, 5.0)
+    let q_v: Point2 = Point2.new(0.0, 0.0)
+    let q_e: Point2 = Point2.new(0.5, 0.0)
+
+    let p_in: PositionInTriangulation = dt.locate(q_in)
+    let p_out: PositionInTriangulation = dt.locate(q_out)
+    let p_v: PositionInTriangulation = dt.locate(q_v)
+    let p_e: PositionInTriangulation = dt.locate(q_e)
+
+    let nn: Option<VertexHandle> = dt.nearest_neighbor(q_in)
+    let ctr: Point2 = dt.face_circumcenter(FaceHandle.new(1u32))
+    let bw: BarycentricWeights = dt.barycentric_weights(q_in)
+    let v_slice: Option<f64> = dt.barycentric_interpolate(q_in, vals)
+    let v_cb: Option<f64> = dt.barycentric_interpolation(q_in, { vh => vh.index().to_f64() })
+
+    p_in is PositionInTriangulation.OnFace(_)
+        && p_out is PositionInTriangulation.OutsideOfConvexHull(_)
+        && p_v is PositionInTriangulation.OnVertex(_)
+        && p_e is PositionInTriangulation.OnEdge(_)
+        && nn is .Some(_)
+        && !ctr.x.is_nan()
+        && bw.len == 3u8
+        && v_slice is .Some(_)
+        && v_cb is .Some(_)
+}
+
+test "budget: orient2d, incircle, locate, nearest_neighbor, circumcenter, barycentric allocate 0 bytes" {
+    assert zero_alloc_predicates()
+
+    let dt: DelaunayTriangulation = DelaunayTriangulation.bulk_load([
+        Point2.new(0.0, 0.0),
+        Point2.new(1.0, 0.0),
+        Point2.new(1.0, 1.0),
+        Point2.new(0.0, 1.0),
+        Point2.new(0.4, 0.6),
+        Point2.new(0.7, 0.2),
+    ])?
+    let vals: Vec<f64> = Vec.with_capacity<f64>(dt.num_vertices())
+    for i in 0u64..dt.num_vertices() {
+        let p: Point2 = dt.vertex_pos(VertexHandle.new(i.to_u32()))
+        vals.push(p.x + 2.0 * p.y)
+    }
+    assert zero_alloc_mesh_queries(dt, vals.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_collinear_locate(line: DelaunayTriangulation) -> bool {
+    let a: PositionInTriangulation = line.locate(Point2.new(2.0, 0.0))
+    let b: PositionInTriangulation = line.locate(Point2.new(2.5, 0.0))
+    let c: PositionInTriangulation = line.locate(Point2.new(10.0, 0.0))
+    let d: PositionInTriangulation = line.locate(Point2.new(1.0, 3.0))
+    let nn: Option<VertexHandle> = line.nearest_neighbor(Point2.new(2.1, 0.0))
+    a is PositionInTriangulation.OnVertex(_)
+        && b is PositionInTriangulation.OnEdge(_)
+        && c is PositionInTriangulation.OutsideOfConvexHull(_)
+        && d is PositionInTriangulation.OutsideOfConvexHull(_)
+        && nn is .Some(_)
+}
+
+test "budget: collinear locate and nearest_neighbor allocate 0 bytes" {
+    let line: DelaunayTriangulation = DelaunayTriangulation.bulk_load([
+        Point2.new(0.0, 0.0),
+        Point2.new(1.0, 0.0),
+        Point2.new(2.0, 0.0),
+        Point2.new(3.0, 0.0),
+        Point2.new(4.0, 0.0),
+    ])?
+    assert zero_alloc_collinear_locate(line)
+}
+
+test "property: random, collinear, grid, and duplicate clouds satisfy Delaunay & Euler invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mode: u64 = t.pick(4u64)
+    let count: u64 = 5u64 + t.pick(22u64)
+    let pts: Vec<Point2> = Vec.with_capacity<Point2>(count)
+
+    for _ in 0u64..count {
+        if mode == 0u64 {
+            // General position floating point
+            let x: f64 = t.pick(10001u64).to_f64() / 100.0 - 50.0
+            let y: f64 = t.pick(10001u64).to_f64() / 100.0 - 50.0
+            pts.push(Point2.new(x, y))
+        } else if mode == 1u64 {
+            // Small integer grid (many cocircular quadruples + collinear triples + duplicates!)
+            let x: f64 = t.pick(6u64).to_f64()
+            let y: f64 = t.pick(6u64).to_f64()
+            pts.push(Point2.new(x, y))
+        } else if mode == 2u64 {
+            // Collinear diagonal + occasional off-line point
+            let k: f64 = t.pick(15u64).to_f64()
+            let off: f64 = if t.pick(5u64) == 0u64 { t.pick(3u64).to_f64() } else { 0.0 }
+            pts.push(Point2.new(k, k + off))
+        } else {
+            // Clustered + duplicates
+            let bx: f64 = t.pick(3u64).to_f64() * 10.0
+            let by: f64 = t.pick(3u64).to_f64() * 10.0
+            let jx: f64 = t.pick(5u64).to_f64() * 0.125
+            let jy: f64 = t.pick(5u64).to_f64() * 0.125
+            pts.push(Point2.new(bx + jx, by + jy))
+        }
+    }
+
+    let dt: DelaunayTriangulation = DelaunayTriangulation.bulk_load(pts.view_of())?
+    assert dt.verify_invariants()
+
+    // Check nearest_neighbor vs brute force and locate consistency on 6 random queries
+    for _ in 0u64..6u64 {
+        let qx: f64 = t.pick(1001u64).to_f64() / 10.0 - 50.0
+        let qy: f64 = t.pick(1001u64).to_f64() / 10.0 - 50.0
+        let q: Point2 = Point2.new(qx, qy)
+        let nn_v: VertexHandle = dt.nearest_neighbor(q) ?? VertexHandle.new(0u32)
+        let nn_d: f64 = dt.vertex_pos(nn_v).distance_2(q)
+        let min_d: f64 = pts[0u64].distance_2(q)
+        for pi in 1u64..pts.len() {
+            let d: f64 = pts[pi].distance_2(q)
+            if d < min_d { min_d = d }
+        }
+        assert (nn_d - min_d).abs() <= 1e-9 * (min_d + 1.0)
+
+        let _ = dt.locate(q)
+    }
+
+    // Remove up to 3 vertices and re-verify every invariant
+    let rem_n: u64 = if dt.num_vertices() > 3u64 { 3u64 } else { dt.num_vertices() }
+    for _ in 0u64..rem_n {
+        let idx: u32 = t.pick(dt.num_vertices()).to_u32()
+        let _ = dt.remove(VertexHandle.new(idx))
+        assert dt.verify_invariants()
+    }
+}
+
+test "property: CDT random non-crossing constraints preserve CDT invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = 8u64 + t.pick(12u64)
+    let cdt: ConstrainedDelaunayTriangulation = ConstrainedDelaunayTriangulation.new()
+    for _ in 0u64..n {
+        let x: f64 = t.pick(500u64).to_f64() * 0.25
+        let y: f64 = t.pick(500u64).to_f64() * 0.25
+        let _ = cdt.insert(Point2.new(x, y))?
+    }
+    let nv: u64 = cdt.num_vertices()
+    if nv >= 3u64 {
+        for _ in 0u64..6u64 {
+            let a: VertexHandle = VertexHandle.new(t.pick(nv).to_u32())
+            let b: VertexHandle = VertexHandle.new(t.pick(nv).to_u32())
+            let _ = cdt.try_add_constraint(a, b)
+            assert cdt.verify_invariants()
+        }
+    }
+}

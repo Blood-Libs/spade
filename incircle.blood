@@ -1,0 +1,406 @@
+/// Exact adaptive-precision Shewchuk `incircle` predicate and geometric math utilities.
+/// Strictly zero heap allocations (stack-only expansion arrays).
+namespace spade
+
+/// Compresses a non-overlapping expansion `e[0..elen]` in-place (Shewchuk Theorem 23).
+/// Preserves exact value and non-overlapping property; returns the new length (`>= 1`).
+priv fn compress_expansion(elen: u64, mut e: [f64]) -> u64 {
+    if elen <= 1u64 {
+        return elen
+    }
+    let bottom: u64 = elen - 1u64
+    let q: f64 = e[bottom]
+    let eidx: u64 = bottom
+    while eidx > 0u64 {
+        eidx = eidx - 1u64
+        let enow: f64 = e[eidx]
+        let (qnew, small): (f64, f64) = two_sum(q, enow)
+        if small != 0.0 {
+            e[bottom] = qnew
+            bottom = bottom - 1u64
+            q = small
+        } else {
+            q = qnew
+        }
+    }
+    e[bottom] = q
+
+    let top: u64 = 0u64
+    let idx: u64 = bottom + 1u64
+    while idx < elen {
+        let enow: f64 = e[idx]
+        let (qnew, small): (f64, f64) = two_sum(enow, q)
+        if small != 0.0 {
+            e[top] = small
+            top = top + 1u64
+        }
+        q = qnew
+        idx = idx + 1u64
+    }
+    e[top] = q
+    top + 1u64
+}
+
+/// Exact product of two 2-component non-overlapping expansions `u = [u0, u1]` and `v = [v0, v1]`.
+/// Writes up to 8 components into `out` and returns the output length.
+priv fn mul_2x2(u: [f64; 2], v: [f64; 2], mut out: [f64]) -> u64 {
+    let t0: [f64; 4] = [0.0; 4]
+    let t1: [f64; 4] = [0.0; 4]
+    let l0: u64 = scale_expansion_zeroelim(u, 2u64, v[0u64], mut t0)
+    let l1: u64 = scale_expansion_zeroelim(u, 2u64, v[1u64], mut t1)
+    let n: u64 = fast_expansion_sum_zeroelim(t0, l0, t1, l1, mut out)
+    compress_expansion(n, mut out)
+}
+
+/// Exact `u^2 + v^2` where `u` and `v` are 2-component expansions. Writes up to 16 components.
+priv fn lift_exact(u: [f64; 2], v: [f64; 2], mut out: [f64]) -> u64 {
+    let uu: [f64; 8] = [0.0; 8]
+    let vv: [f64; 8] = [0.0; 8]
+    let lu: u64 = mul_2x2(u, u, mut uu)
+    let lv: u64 = mul_2x2(v, v, mut vv)
+    let n: u64 = fast_expansion_sum_zeroelim(uu, lu, vv, lv, mut out)
+    compress_expansion(n, mut out)
+}
+
+/// Exact `ax * by - ay * bx` where each operand is a 2-component expansion. Writes up to 16.
+priv fn cross_exact(ax: [f64; 2], ay: [f64; 2], bx: [f64; 2], by: [f64; 2], mut out: [f64]) -> u64 {
+    let p1: [f64; 8] = [0.0; 8]
+    let p2: [f64; 8] = [0.0; 8]
+    let l1: u64 = mul_2x2(ax, by, mut p1)
+    let l2: u64 = mul_2x2(ay, bx, mut p2)
+    let i: u64 = 0u64
+    while i < l2 {
+        p2[i] = -p2[i]
+        i = i + 1u64
+    }
+    let n: u64 = fast_expansion_sum_zeroelim(p1, l1, p2, l2, mut out)
+    compress_expansion(n, mut out)
+}
+
+/// Exact product of two compressed expansions `a[0..alen]` (`<= 16`) and `b[0..blen]` (`<= 16`).
+/// Writes compressed result into `out` (caller provides capacity `>= 128`) and returns its length.
+priv fn mul_exp_small(a: [f64], alen: u64, b: [f64], blen: u64, mut out: [f64]) -> u64 {
+    let acc: [f64; 128] = [0.0; 128]
+    let tmp: [f64; 128] = [0.0; 128]
+    let term: [f64; 32] = [0.0; 32]
+    let acc_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < blen {
+        if b[i] != 0.0 {
+            let tlen: u64 = scale_expansion_zeroelim(a, alen, b[i], mut term)
+            let nlen: u64 = fast_expansion_sum_zeroelim(acc, acc_len, term, tlen, mut tmp)
+            let clen: u64 = compress_expansion(nlen, mut tmp)
+            let k: u64 = 0u64
+            while k < clen {
+                acc[k] = tmp[k]
+                k = k + 1u64
+            }
+            acc_len = clen
+        }
+        i = i + 1u64
+    }
+    if acc_len == 0u64 {
+        out[0u64] = 0.0
+        return 1u64
+    }
+    let k: u64 = 0u64
+    while k < acc_len {
+        out[k] = acc[k]
+        k = k + 1u64
+    }
+    acc_len
+}
+
+/// Exact Stage D `incircle` fallback via exact compressed non-overlapping expansions.
+/// Only reached on cocircular or ~1e-30 near-cocircular quadruples.
+priv fn incircle_exact(pa: Point2, pb: Point2, pc: Point2, pd: Point2) -> f64 {
+    let (adx_hi, adx_lo): (f64, f64) = two_diff(pa.x, pd.x)
+    let (ady_hi, ady_lo): (f64, f64) = two_diff(pa.y, pd.y)
+    let (bdx_hi, bdx_lo): (f64, f64) = two_diff(pb.x, pd.x)
+    let (bdy_hi, bdy_lo): (f64, f64) = two_diff(pb.y, pd.y)
+    let (cdx_hi, cdx_lo): (f64, f64) = two_diff(pc.x, pd.x)
+    let (cdy_hi, cdy_lo): (f64, f64) = two_diff(pc.y, pd.y)
+
+    let ax: [f64; 2] = [adx_lo, adx_hi]
+    let ay: [f64; 2] = [ady_lo, ady_hi]
+    let bx: [f64; 2] = [bdx_lo, bdx_hi]
+    let by: [f64; 2] = [bdy_lo, bdy_hi]
+    let cx: [f64; 2] = [cdx_lo, cdx_hi]
+    let cy: [f64; 2] = [cdy_lo, cdy_hi]
+
+    let la: [f64; 16] = [0.0; 16]
+    let lb: [f64; 16] = [0.0; 16]
+    let lc: [f64; 16] = [0.0; 16]
+    let la_len: u64 = lift_exact(ax, ay, mut la)
+    let lb_len: u64 = lift_exact(bx, by, mut lb)
+    let lc_len: u64 = lift_exact(cx, cy, mut lc)
+
+    let bc: [f64; 16] = [0.0; 16]
+    let ca: [f64; 16] = [0.0; 16]
+    let ab: [f64; 16] = [0.0; 16]
+    let bc_len: u64 = cross_exact(bx, by, cx, cy, mut bc)
+    let ca_len: u64 = cross_exact(cx, cy, ax, ay, mut ca)
+    let ab_len: u64 = cross_exact(ax, ay, bx, by, mut ab)
+
+    let ta: [f64; 128] = [0.0; 128]
+    let tb: [f64; 128] = [0.0; 128]
+    let tc: [f64; 128] = [0.0; 128]
+    let ta_len: u64 = mul_exp_small(la, la_len, bc, bc_len, mut ta)
+    let tb_len: u64 = mul_exp_small(lb, lb_len, ca, ca_len, mut tb)
+    let tc_len: u64 = mul_exp_small(lc, lc_len, ab, ab_len, mut tc)
+
+    let sum_ab: [f64; 256] = [0.0; 256]
+    let sab_len: u64 = fast_expansion_sum_zeroelim(ta, ta_len, tb, tb_len, mut sum_ab)
+    let sab_c: u64 = compress_expansion(sab_len, mut sum_ab)
+
+    let fin: [f64; 256] = [0.0; 256]
+    let fin_len: u64 = fast_expansion_sum_zeroelim(sum_ab, sab_c, tc, tc_len, mut fin)
+    fin[fin_len - 1u64]
+}
+
+/// Adaptive Stages B & C for `incircle`, falling back to `incircle_exact` on Stage D.
+priv fn incircle_adapt(pa: Point2, pb: Point2, pc: Point2, pd: Point2, permanent: f64) -> f64 {
+    let adx: f64 = pa.x - pd.x
+    let bdx: f64 = pb.x - pd.x
+    let cdx: f64 = pc.x - pd.x
+    let ady: f64 = pa.y - pd.y
+    let bdy: f64 = pb.y - pd.y
+    let cdy: f64 = pc.y - pd.y
+
+    let (bdxcdy1, bdxcdy0): (f64, f64) = two_product(bdx, cdy)
+    let (cdxbdy1, cdxbdy0): (f64, f64) = two_product(cdx, bdy)
+    let bc: [f64; 4] = two_two_diff(bdxcdy1, bdxcdy0, cdxbdy1, cdxbdy0)
+
+    let axbc: [f64; 8] = [0.0; 8]
+    let axxbc: [f64; 16] = [0.0; 16]
+    let aybc: [f64; 8] = [0.0; 8]
+    let ayybc: [f64; 16] = [0.0; 16]
+    let adet: [f64; 32] = [0.0; 32]
+    let axbclen: u64 = scale_expansion_zeroelim(bc, 4u64, adx, mut axbc)
+    let axxbclen: u64 = scale_expansion_zeroelim(axbc, axbclen, adx, mut axxbc)
+    let aybclen: u64 = scale_expansion_zeroelim(bc, 4u64, ady, mut aybc)
+    let ayybclen: u64 = scale_expansion_zeroelim(aybc, aybclen, ady, mut ayybc)
+    let alen: u64 = fast_expansion_sum_zeroelim(axxbc, axxbclen, ayybc, ayybclen, mut adet)
+
+    let (cdxady1, cdxady0): (f64, f64) = two_product(cdx, ady)
+    let (adxcdy1, adxcdy0): (f64, f64) = two_product(adx, cdy)
+    let ca: [f64; 4] = two_two_diff(cdxady1, cdxady0, adxcdy1, adxcdy0)
+
+    let bxca: [f64; 8] = [0.0; 8]
+    let bxxca: [f64; 16] = [0.0; 16]
+    let byca: [f64; 8] = [0.0; 8]
+    let byyca: [f64; 16] = [0.0; 16]
+    let bdet: [f64; 32] = [0.0; 32]
+    let bxcalen: u64 = scale_expansion_zeroelim(ca, 4u64, bdx, mut bxca)
+    let bxxcalen: u64 = scale_expansion_zeroelim(bxca, bxcalen, bdx, mut bxxca)
+    let bycalen: u64 = scale_expansion_zeroelim(ca, 4u64, bdy, mut byca)
+    let byycalen: u64 = scale_expansion_zeroelim(byca, bycalen, bdy, mut byyca)
+    let blen: u64 = fast_expansion_sum_zeroelim(bxxca, bxxcalen, byyca, byycalen, mut bdet)
+
+    let (adxbdy1, adxbdy0): (f64, f64) = two_product(adx, bdy)
+    let (bdxady1, bdxady0): (f64, f64) = two_product(bdx, ady)
+    let ab: [f64; 4] = two_two_diff(adxbdy1, adxbdy0, bdxady1, bdxady0)
+
+    let cxab: [f64; 8] = [0.0; 8]
+    let cxxab: [f64; 16] = [0.0; 16]
+    let cyab: [f64; 8] = [0.0; 8]
+    let cyyab: [f64; 16] = [0.0; 16]
+    let cdet: [f64; 32] = [0.0; 32]
+    let cxablen: u64 = scale_expansion_zeroelim(ab, 4u64, cdx, mut cxab)
+    let cxxablen: u64 = scale_expansion_zeroelim(cxab, cxablen, cdx, mut cxxab)
+    let cyablen: u64 = scale_expansion_zeroelim(ab, 4u64, cdy, mut cyab)
+    let cyyablen: u64 = scale_expansion_zeroelim(cyab, cyablen, cdy, mut cyyab)
+    let clen: u64 = fast_expansion_sum_zeroelim(cxxab, cxxablen, cyyab, cyyablen, mut cdet)
+
+    let abdet: [f64; 64] = [0.0; 64]
+    let ablen: u64 = fast_expansion_sum_zeroelim(adet, alen, bdet, blen, mut abdet)
+    let fin1: [f64; 96] = [0.0; 96]
+    let finlen: u64 = fast_expansion_sum_zeroelim(abdet, ablen, cdet, clen, mut fin1)
+
+    let det: f64 = estimate(fin1, finlen)
+    let errbound_b: f64 = ICCERRBOUND_B * permanent
+    if det >= errbound_b || -det >= errbound_b {
+        return det
+    }
+
+    let (_, adxtail): (f64, f64) = two_diff(pa.x, pd.x)
+    let (_, adytail): (f64, f64) = two_diff(pa.y, pd.y)
+    let (_, bdxtail): (f64, f64) = two_diff(pb.x, pd.x)
+    let (_, bdytail): (f64, f64) = two_diff(pb.y, pd.y)
+    let (_, cdxtail): (f64, f64) = two_diff(pc.x, pd.x)
+    let (_, cdytail): (f64, f64) = two_diff(pc.y, pd.y)
+
+    if adxtail == 0.0
+        && bdxtail == 0.0
+        && cdxtail == 0.0
+        && adytail == 0.0
+        && bdytail == 0.0
+        && cdytail == 0.0
+    {
+        return det
+    }
+
+    let errbound_c: f64 = ICCERRBOUND_C * permanent + RESULTERRBOUND * det.abs()
+    det = det
+        + ((adx * adx + ady * ady)
+            * ((bdx * cdytail + cdy * bdxtail) - (bdy * cdxtail + cdx * bdytail))
+            + 2.0 * (adx * adxtail + ady * adytail) * (bdx * cdy - bdy * cdx))
+        + ((bdx * bdx + bdy * bdy)
+            * ((cdx * adytail + ady * cdxtail) - (cdy * adxtail + adx * cdytail))
+            + 2.0 * (bdx * bdxtail + bdy * bdytail) * (cdx * ady - cdy * adx))
+        + ((cdx * cdx + cdy * cdy)
+            * ((adx * bdytail + bdy * adxtail) - (ady * bdxtail + bdx * adytail))
+            + 2.0 * (cdx * cdxtail + cdy * cdytail) * (adx * bdy - ady * bdx))
+    if det >= errbound_c || -det >= errbound_c {
+        return det
+    }
+
+    incircle_exact(pa, pb, pc, pd)
+}
+
+/// Exact Shewchuk `incircle(pa, pb, pc, pd)`:
+/// When `(pa, pb, pc)` are ordered counterclockwise:
+/// - `> 0.0` if `pd` lies strictly inside the circumcircle of `(pa, pb, pc)`.
+/// - `< 0.0` if `pd` lies strictly outside.
+/// - `== 0.0` if the four points are cocircular.
+@inline
+pub fn incircle(pa: Point2, pb: Point2, pc: Point2, pd: Point2) -> f64 {
+    let adx: f64 = pa.x - pd.x
+    let bdx: f64 = pb.x - pd.x
+    let cdx: f64 = pc.x - pd.x
+    let ady: f64 = pa.y - pd.y
+    let bdy: f64 = pb.y - pd.y
+    let cdy: f64 = pc.y - pd.y
+
+    let bdxcdy: f64 = bdx * cdy
+    let cdxbdy: f64 = cdx * bdy
+    let alift: f64 = adx * adx + ady * ady
+
+    let cdxady: f64 = cdx * ady
+    let adxcdy: f64 = adx * cdy
+    let blift: f64 = bdx * bdx + bdy * bdy
+
+    let adxbdy: f64 = adx * bdy
+    let bdxady: f64 = bdx * ady
+    let clift: f64 = cdx * cdx + cdy * cdy
+
+    let det: f64 = alift * (bdxcdy - cdxbdy)
+        + blift * (cdxady - adxcdy)
+        + clift * (adxbdy - bdxady)
+
+    let permanent: f64 = (bdxcdy.abs() + cdxbdy.abs()) * alift
+        + (cdxady.abs() + adxcdy.abs()) * blift
+        + (adxbdy.abs() + bdxady.abs()) * clift
+
+    let errbound: f64 = ICCERRBOUND_A * permanent
+    if det > errbound || -det > errbound {
+        return det
+    }
+    incircle_adapt(pa, pb, pc, pd, permanent)
+}
+
+/// Returns `true` iff `p` lies strictly inside the circumcircle of the CCW triangle `(v1, v2, v3)`.
+@inline
+pub fn contained_in_circumference(v1: Point2, v2: Point2, v3: Point2, p: Point2) -> bool {
+    incircle(v1, v2, v3, p) > 0.0
+}
+
+/// Exact side query for `query` relative to directed line `p1 -> p2`.
+@inline
+pub fn side_query(p1: Point2, p2: Point2, query: Point2) -> LineSideInfo {
+    LineSideInfo.from_determinant(orient2d(p1, p2, query))
+}
+
+/// Returns `true` if `(p1, p2, query)` is counterclockwise or collinear.
+@inline
+pub fn is_ordered_ccw(p1: Point2, p2: Point2, query: Point2) -> bool {
+    orient2d(p1, p2, query) >= 0.0
+}
+
+/// Projects `query` onto the directed segment `p1 -> p2`.
+@inline
+pub fn project_point(p1: Point2, p2: Point2, query: Point2) -> PointProjection {
+    let dir: Point2 = p2.sub(p1)
+    PointProjection.new(query.sub(p1).dot(dir), dir.length2())
+}
+
+/// Nearest point on segment `[p1, p2]` to `query`.
+@inline
+pub fn nearest_point_on_edge(p1: Point2, p2: Point2, query: Point2) -> Point2 {
+    let dir: Point2 = p2.sub(p1)
+    let proj: PointProjection = project_point(p1, p2, query)
+    if proj.is_on_edge() {
+        p1.add(dir.mul(proj.relative_position()))
+    } else if proj.is_before_edge() {
+        p1
+    } else {
+        p2
+    }
+}
+
+/// Squared Euclidean distance from `query` to segment `[p1, p2]`.
+@inline
+pub fn distance_2_edge(p1: Point2, p2: Point2, query: Point2) -> f64 {
+    query.sub(nearest_point_on_edge(p1, p2, query)).length2()
+}
+
+/// Returns `true` if two non-collinear segments `[from0, to0]` and `[from1, to1]` intersect
+/// (including touching endpoints).
+@inline
+pub fn intersects_edge_non_collinear(
+    from0: Point2,
+    to0: Point2,
+    from1: Point2,
+    to1: Point2,
+) -> bool {
+    let o_from: LineSideInfo = side_query(from0, to0, from1)
+    let o_to: LineSideInfo = side_query(from0, to0, to1)
+    let s_from: LineSideInfo = side_query(from1, to1, from0)
+    let s_to: LineSideInfo = side_query(from1, to1, to0)
+    !o_from.same_side(o_to) && !s_from.same_side(s_to)
+}
+
+/// Computes the circumcenter and squared circumradius of triangle `(v0, v1, v2)`.
+@inline
+pub fn circumcircle(v0: Point2, v1: Point2, v2: Point2) -> (Point2, f64) {
+    let b: Point2 = v1.sub(v0)
+    let c: Point2 = v2.sub(v0)
+    let d: f64 = 2.0 * (b.x * c.y - c.x * b.y)
+    let len_b: f64 = b.dot(b)
+    let len_c: f64 = c.dot(c)
+    let d_inv: f64 = 1.0 / d
+    let rx: f64 = (len_b * c.y - len_c * b.y) * d_inv
+    let ry: f64 = (-len_b * c.x + len_c * b.x) * d_inv
+    (Point2.new(rx + v0.x, ry + v0.y), rx * rx + ry * ry)
+}
+
+/// Computes the circumcenter of triangle `(v0, v1, v2)`.
+@inline
+pub fn circumcenter(v0: Point2, v1: Point2, v2: Point2) -> Point2 {
+    let (ctr, _): (Point2, f64) = circumcircle(v0, v1, v2)
+    ctr
+}
+
+/// Computes the unsigned area of triangle `(v0, v1, v2)`.
+@inline
+pub fn triangle_area(v0: Point2, v1: Point2, v2: Point2) -> f64 {
+    let b: Point2 = v1.sub(v0)
+    let c: Point2 = v2.sub(v0)
+    (b.x * c.y - b.y * c.x).abs() * 0.5
+}
+
+/// Computes the intersection point of two lines `(p1, p2)` and `(p3, p4)`.
+pub fn line_line_intersection(p1: Point2, p2: Point2, p3: Point2, p4: Point2) -> Point2 {
+    let a1: f64 = p2.y - p1.y
+    let b1: f64 = p1.x - p2.x
+    let c1: f64 = a1 * p1.x + b1 * p1.y
+    let a2: f64 = p4.y - p3.y
+    let b2: f64 = p3.x - p4.x
+    let c2: f64 = a2 * p3.x + b2 * p3.y
+    let det: f64 = a1 * b2 - a2 * b1
+    if det == 0.0 {
+        Point2.new(std.f64.INFINITY, std.f64.INFINITY)
+    } else {
+        Point2.new((b2 * c1 - b1 * c2) / det, (a1 * c2 - a2 * c1) / det)
+    }
+}

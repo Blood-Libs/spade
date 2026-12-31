@@ -1,0 +1,436 @@
+/// Zero-allocation point location, nearest-neighbor walk, and straight-line edge intersection tracer.
+namespace spade
+
+/// Internal location result when all triangulation vertices lie on a single line.
+@derive(Copy, std.Eq, std.Show)
+pub enum CollinearPosition {
+    OnEdge(DirectedEdgeHandle),
+    OnVertex(VertexHandle),
+    NotOnLine(DirectedEdgeHandle),
+    ExtendingLine(VertexHandle),
+}
+
+/// Lexicographic ordering on finite points `(x, y)` matching Rust `Point2::partial_cmp`.
+@inline
+pub fn point_lt(a: Point2, b: Point2) -> bool {
+    a.x < b.x || (a.x == b.x && a.y < b.y)
+}
+
+/// Zero-allocation collinear point location (scans vertex/edge arena directly without sorting).
+pub fn locate_collinear(dcel: Dcel, pos: Point2) -> CollinearPosition {
+    let e0: DirectedEdgeHandle = DirectedEdgeHandle.new(0u32)
+    let sq: LineSideInfo = dcel.edge_side_query(e0, pos)
+    if sq.is_on_left_side() {
+        return CollinearPosition.NotOnLine(e0)
+    }
+    if sq.is_on_right_side() {
+        return CollinearPosition.NotOnLine(e0.rev())
+    }
+
+    let nv: u64 = dcel.num_vertices()
+    let has_min: bool = false
+    let min_v: VertexHandle = VertexHandle.new(0u32)
+    let min_p: Point2 = Point2.origin()
+    let max_v: VertexHandle = VertexHandle.new(0u32)
+    let max_p: Point2 = Point2.origin()
+
+    for i in 0u64..nv {
+        let ve: VertexEntry = dcel.vertices[i]
+        if ve.out_edge != NO_HANDLE {
+            let p: Point2 = ve.pos
+            if p == pos {
+                return CollinearPosition.OnVertex(VertexHandle.new(i.to_u32()))
+            }
+            if !has_min {
+                has_min = true
+                min_v = VertexHandle.new(i.to_u32())
+                min_p = p
+                max_v = VertexHandle.new(i.to_u32())
+                max_p = p
+            } else {
+                if point_lt(p, min_p) {
+                    min_v = VertexHandle.new(i.to_u32())
+                    min_p = p
+                }
+                if point_lt(max_p, p) {
+                    max_v = VertexHandle.new(i.to_u32())
+                    max_p = p
+                }
+            }
+        }
+    }
+
+    if point_lt(pos, min_p) {
+        return CollinearPosition.ExtendingLine(min_v)
+    }
+    if point_lt(max_p, pos) {
+        return CollinearPosition.ExtendingLine(max_v)
+    }
+
+    let ne: u64 = dcel.num_undirected_edges()
+    for ui in 0u64..ne {
+        let e: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(ui.to_u32())
+        let p0: Point2 = dcel.vertex_pos(dcel.from(e))
+        let p1: Point2 = dcel.vertex_pos(dcel.to(e))
+        if (point_lt(p0, pos) && point_lt(pos, p1)) || (point_lt(p1, pos) && point_lt(pos, p0)) {
+            return CollinearPosition.OnEdge(e)
+        }
+    }
+    CollinearPosition.ExtendingLine(max_v)
+}
+
+/// Converts a `CollinearPosition` into a public `PositionInTriangulation`.
+pub fn collinear_to_position(dcel: Dcel, cp: CollinearPosition) -> PositionInTriangulation {
+    match cp {
+        CollinearPosition.OnEdge(e) => PositionInTriangulation.OnEdge(e),
+        CollinearPosition.OnVertex(v) => PositionInTriangulation.OnVertex(v),
+        CollinearPosition.NotOnLine(e) => PositionInTriangulation.OutsideOfConvexHull(e),
+        CollinearPosition.ExtendingLine(v) => {
+            let out_e: DirectedEdgeHandle = DirectedEdgeHandle.new(dcel.vertices[v.index()].out_edge)
+            PositionInTriangulation.OutsideOfConvexHull(out_e)
+        }
+    }
+}
+
+/// Greedy hill-climbing walk to the local nearest vertex starting from `start` (0 heap allocs).
+pub fn walk_to_nearest_neighbor(dcel: Dcel, start: VertexHandle, target: Point2) -> VertexHandle {
+    let cur_v: VertexHandle = if start.index() < dcel.num_vertices() { start } else { VertexHandle.new(0u32) }
+    let start_pos: Point2 = dcel.vertex_pos(cur_v)
+    if start_pos == target {
+        return cur_v
+    }
+    let cur_dist: f64 = target.distance_2(start_pos)
+    while true {
+        let out_opt: Option<DirectedEdgeHandle> = dcel.vertex_out_edge(cur_v)
+        let .Some(first_e) = out_opt else { break }
+        let e: DirectedEdgeHandle = first_e
+        let moved: bool = false
+        while true {
+            let cand: VertexHandle = dcel.to(e)
+            let d: f64 = dcel.vertex_pos(cand).distance_2(target)
+            if d < cur_dist {
+                cur_dist = d
+                cur_v = cand
+                moved = true
+                break
+            }
+            e = dcel.ccw(e)
+            if e == first_e {
+                break
+            }
+        }
+        if !moved {
+            break
+        }
+    }
+    cur_v
+}
+
+/// Zero-allocation exact point location via greedy walk + robust angular visibility walk.
+pub fn locate_with_hint_core(
+    dcel: Dcel,
+    target: Point2,
+    hint: VertexHandle,
+) -> PositionInTriangulation {
+    if target.x.is_nan() || target.y.is_nan() {
+        return PositionInTriangulation.NoTriangulation
+    }
+    let nv: u64 = dcel.num_vertices()
+    if nv < 2u64 {
+        if nv == 1u64 && dcel.vertex_pos(VertexHandle.new(0u32)) == target {
+            return PositionInTriangulation.OnVertex(VertexHandle.new(0u32))
+        }
+        return PositionInTriangulation.NoTriangulation
+    }
+    if dcel.all_vertices_on_line() {
+        return collinear_to_position(dcel, locate_collinear(dcel, target))
+    }
+
+    let closest: VertexHandle = walk_to_nearest_neighbor(dcel, hint, target)
+    let e0: DirectedEdgeHandle = DirectedEdgeHandle.new(dcel.vertices[closest.index()].out_edge)
+    let e0_q: LineSideInfo = dcel.edge_side_query(e0, target)
+    let rotate_ccw: bool = e0_q.is_on_left_side_or_on_line()
+
+    let budget: u64 = dcel.num_directed_edges() + 4u64
+    while budget > 0u64 {
+        budget = budget - 1u64
+        let v_from: VertexHandle = dcel.from(e0)
+        let v_to: VertexHandle = dcel.to(e0)
+        if dcel.vertex_pos(v_from) == target {
+            return PositionInTriangulation.OnVertex(v_from)
+        }
+        if dcel.vertex_pos(v_to) == target {
+            return PositionInTriangulation.OnVertex(v_to)
+        }
+
+        if e0_q.is_on_line() {
+            if dcel.is_outer_edge(e0) {
+                e0 = e0.rev()
+            }
+            e0 = dcel.prev(e0)
+            e0_q = dcel.edge_side_query(e0, target)
+            rotate_ccw = e0_q.is_on_left_side_or_on_line()
+            continue
+        }
+
+        let e1: DirectedEdgeHandle = if rotate_ccw { e0 } else { e0.rev() }
+        let f: FaceHandle = dcel.face_of(e1)
+        if f.is_outer() {
+            return PositionInTriangulation.OutsideOfConvexHull(e1)
+        }
+
+        let rotated: DirectedEdgeHandle = if rotate_ccw { dcel.ccw(e0) } else { dcel.cw(e0) }
+        let rot_q: LineSideInfo = dcel.edge_side_query(rotated, target)
+        if rot_q.is_on_line() || rot_q.is_on_left_side() == rotate_ccw {
+            e0 = rotated
+            e0_q = rot_q
+            continue
+        }
+
+        let e2: DirectedEdgeHandle = if rotate_ccw { dcel.next(e1) } else { dcel.prev(e1) }
+        let e2_q: LineSideInfo = dcel.edge_side_query(e2, target)
+        if e2_q.is_on_line() {
+            return PositionInTriangulation.OnEdge(e2)
+        }
+        if e2_q.is_on_left_side() {
+            return PositionInTriangulation.OnFace(f)
+        }
+
+        e0 = e2.rev()
+        e0_q = e2_q.reversed()
+        if !dcel.is_outer_edge(e0) {
+            e0 = dcel.prev(e0)
+            e0_q = dcel.edge_side_query(e0, target)
+        }
+        rotate_ccw = e0_q.is_on_left_side_or_on_line()
+    }
+    PositionInTriangulation.NoTriangulation
+}
+
+/// Zero-allocation nearest-neighbor query on a Delaunay DCEL.
+pub fn nearest_neighbor_core(dcel: Dcel, target: Point2, hint: VertexHandle) -> Option<VertexHandle> {
+    if dcel.num_vertices() == 0u64 {
+        return .None
+    }
+    .Some(walk_to_nearest_neighbor(dcel, hint, target))
+}
+
+/// Intersection event yielded while tracing a straight segment through a triangulation.
+@derive(Copy, std.Eq, std.Show)
+pub enum LineIntersection {
+    EdgeIntersection(DirectedEdgeHandle),
+    VertexIntersection(VertexHandle),
+    EdgeOverlap(DirectedEdgeHandle),
+}
+
+/// Stateful straight-line intersection tracer (zero-allocation per `next()` step).
+@derive(Copy, std.Show)
+pub struct LineTracer {
+    pub cur: Option<LineIntersection>,
+    pub line_from: Point2,
+    pub line_to: Point2,
+}
+
+priv fn trace_out_of_vertex(dcel: Dcel, v: VertexHandle, line_to: Point2) -> Option<LineIntersection> {
+    let out_opt: Option<DirectedEdgeHandle> = dcel.vertex_out_edge(v)
+    let .Some(cur_start) = out_opt else { return .None }
+    let cur: DirectedEdgeHandle = cur_start
+    let cur_q: LineSideInfo = dcel.edge_side_query(cur, line_to)
+    let iter_ccw: bool = cur_q.is_on_left_side()
+
+    let guard: u64 = dcel.num_directed_edges() + 4u64
+    while guard > 0u64 {
+        guard = guard - 1u64
+        if cur_q.is_on_line() && !dcel.edge_project(cur, line_to).is_before_edge() {
+            return .Some(LineIntersection.EdgeOverlap(cur))
+        }
+        let nxt: DirectedEdgeHandle = if iter_ccw { dcel.ccw(cur) } else { dcel.cw(cur) }
+        let nxt_q: LineSideInfo = dcel.edge_side_query(nxt, line_to)
+        if nxt_q.is_on_line() && !dcel.edge_project(nxt, line_to).is_before_edge() {
+            return .Some(LineIntersection.EdgeOverlap(nxt))
+        }
+        let between_face: FaceHandle = if iter_ccw { dcel.face_of(cur) } else { dcel.face_of(nxt) }
+        if between_face.is_outer() {
+            return .None
+        }
+        if iter_ccw == nxt_q.is_on_right_side() {
+            let seg_e: DirectedEdgeHandle = if iter_ccw { dcel.next(cur) } else { dcel.prev(cur.rev()) }
+            let inter: DirectedEdgeHandle = seg_e.rev()
+            if dcel.edge_side_query(inter, line_to).is_on_right_side() {
+                return .None
+            }
+            return .Some(LineIntersection.EdgeIntersection(inter))
+        }
+        cur_q = nxt_q
+        cur = nxt
+    }
+    .None
+}
+
+priv fn trace_out_of_edge(
+    dcel: Dcel,
+    edge: DirectedEdgeHandle,
+    line_from: Point2,
+    line_to: Point2,
+) -> Option<LineIntersection> {
+    if dcel.is_outer_edge(edge) {
+        return .None
+    }
+    let e_prev: DirectedEdgeHandle = dcel.prev(edge)
+    let o_next: DirectedEdgeHandle = dcel.next(edge)
+    let prev_inter: bool = intersects_edge_non_collinear(
+        dcel.vertex_pos(dcel.from(e_prev)),
+        dcel.vertex_pos(dcel.to(e_prev)),
+        line_from,
+        line_to,
+    )
+    let next_inter: bool = intersects_edge_non_collinear(
+        dcel.vertex_pos(dcel.from(o_next)),
+        dcel.vertex_pos(dcel.to(o_next)),
+        line_from,
+        line_to,
+    )
+    if prev_inter && !next_inter {
+        .Some(LineIntersection.EdgeIntersection(e_prev.rev()))
+    } else if !prev_inter && next_inter {
+        .Some(LineIntersection.EdgeIntersection(o_next.rev()))
+    } else if prev_inter && next_inter {
+        .Some(LineIntersection.VertexIntersection(dcel.from(e_prev)))
+    } else {
+        .None
+    }
+}
+
+pub fn LineTracer.from_handles(dcel: Dcel, from_v: VertexHandle, to_v: VertexHandle) -> LineTracer {
+    LineTracer {
+        cur: .Some(LineIntersection.VertexIntersection(from_v)),
+        line_from: dcel.vertex_pos(from_v),
+        line_to: dcel.vertex_pos(to_v),
+    }
+}
+
+pub fn LineTracer.from_points(dcel: Dcel, line_from: Point2, line_to: Point2) -> LineTracer {
+    let first: Option<LineIntersection> = match locate_with_hint_core(dcel, line_from, VertexHandle.new(0u32)) {
+        PositionInTriangulation.OnVertex(v) => .Some(LineIntersection.VertexIntersection(v)),
+        PositionInTriangulation.OnFace(f) => {
+            let edges: [DirectedEdgeHandle; 3] = dcel.face_edges(f)
+            let found: Option<LineIntersection> = .None
+            for i in 0u64..3u64 {
+                let e: DirectedEdgeHandle = edges[i]
+                let p0: Point2 = dcel.vertex_pos(dcel.from(e))
+                let p1: Point2 = dcel.vertex_pos(dcel.to(e))
+                if intersects_edge_non_collinear(line_from, line_to, p0, p1) {
+                    if side_query(line_from, line_to, p0).is_on_line() {
+                        found = .Some(LineIntersection.VertexIntersection(dcel.from(e)))
+                    } else if side_query(line_from, line_to, p1).is_on_line() {
+                        found = .Some(LineIntersection.VertexIntersection(dcel.to(e)))
+                    } else {
+                        found = .Some(LineIntersection.EdgeIntersection(e.rev()))
+                    }
+                    break
+                }
+            }
+            found
+        }
+        PositionInTriangulation.OnEdge(e) => {
+            let p0: Point2 = dcel.vertex_pos(dcel.from(e))
+            let p1: Point2 = dcel.vertex_pos(dcel.to(e))
+            let fq: LineSideInfo = side_query(line_from, line_to, p0)
+            let tq: LineSideInfo = side_query(line_from, line_to, p1)
+            if fq.is_on_line() && tq.is_on_line() {
+                if p1.distance_2(line_to) < p0.distance_2(line_to) {
+                    .Some(LineIntersection.EdgeOverlap(e))
+                } else {
+                    .Some(LineIntersection.EdgeOverlap(e.rev()))
+                }
+            } else if dcel.edge_side_query(e, line_to).is_on_left_side() {
+                .Some(LineIntersection.EdgeIntersection(e))
+            } else {
+                .Some(LineIntersection.EdgeIntersection(e.rev()))
+            }
+        }
+        PositionInTriangulation.OutsideOfConvexHull(eh) => {
+            let e: DirectedEdgeHandle = eh
+            let found: Option<LineIntersection> = .None
+            let guard: u64 = dcel.num_directed_edges() + 4u64
+            while guard > 0u64 {
+                guard = guard - 1u64
+                let lfq: LineSideInfo = dcel.edge_side_query(e, line_from)
+                if lfq.is_on_line() {
+                    let df: f64 = dcel.vertex_pos(dcel.from(e)).distance_2(line_from)
+                    let dt: f64 = dcel.vertex_pos(dcel.to(e)).distance_2(line_from)
+                    let v: VertexHandle = if dt < df { dcel.to(e) } else { dcel.from(e) }
+                    found = .Some(LineIntersection.VertexIntersection(v))
+                    break
+                }
+                if dcel.edge_side_query(e, line_to).is_on_left_side() {
+                    break
+                }
+                let efq: LineSideInfo = side_query(line_from, line_to, dcel.vertex_pos(dcel.from(e)))
+                let etq: LineSideInfo = side_query(line_from, line_to, dcel.vertex_pos(dcel.to(e)))
+                let f_left: bool = efq.is_on_left_side()
+                let t_left_eq: bool = etq.is_on_left_side_or_on_line()
+                if f_left && t_left_eq {
+                    e = dcel.prev(e)
+                } else if !f_left && !t_left_eq {
+                    e = dcel.next(e)
+                } else if !f_left && t_left_eq {
+                    if etq.is_on_line() {
+                        found = .Some(LineIntersection.VertexIntersection(dcel.to(e)))
+                    } else if efq.is_on_line() {
+                        found = .Some(LineIntersection.VertexIntersection(dcel.from(e)))
+                    } else {
+                        found = .Some(LineIntersection.EdgeIntersection(e.rev()))
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+            found
+        }
+        PositionInTriangulation.NoTriangulation => {
+            if dcel.num_vertices() == 1u64 {
+                let p0: Point2 = dcel.vertex_pos(VertexHandle.new(0u32))
+                if project_point(line_from, line_to, p0).is_on_edge()
+                    && side_query(line_from, line_to, p0).is_on_line()
+                {
+                    .Some(LineIntersection.VertexIntersection(VertexHandle.new(0u32)))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    LineTracer { cur: first, line_from: line_from, line_to: line_to }
+}
+
+pub fn LineTracer.next(mut tr: LineTracer, dcel: Dcel) -> Option<LineIntersection> {
+    let cur: Option<LineIntersection> = tr.cur
+    let nxt: Option<LineIntersection> = match cur {
+        .None => .None,
+        .Some(LineIntersection.EdgeIntersection(e)) => {
+            trace_out_of_edge(dcel, e, tr.line_from, tr.line_to)
+        }
+        .Some(LineIntersection.VertexIntersection(v)) => {
+            if dcel.vertex_pos(v) == tr.line_to {
+                .None
+            } else {
+                trace_out_of_vertex(dcel, v, tr.line_to)
+            }
+        }
+        .Some(LineIntersection.EdgeOverlap(e)) => {
+            if tr.line_from == tr.line_to {
+                .None
+            } else if project_point(tr.line_from, tr.line_to, dcel.vertex_pos(dcel.to(e))).is_on_edge() {
+                .Some(LineIntersection.VertexIntersection(dcel.to(e)))
+            } else {
+                .None
+            }
+        }
+    }
+    tr.cur = nxt
+    cur
+}

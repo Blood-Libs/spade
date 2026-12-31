@@ -1,0 +1,391 @@
+/// Zero-allocation barycentric interpolation and Sibson natural-neighbor interpolation.
+namespace spade
+
+/// A natural neighbor vertex handle paired with its normalized Sibson weight (weights sum to 1.0).
+@derive(Copy, std.Show)
+pub struct NaturalNeighborWeight {
+    pub vertex: VertexHandle,
+    pub weight: f64,
+}
+
+/// Computes barycentric coordinates `(l0, l1, l2)` of `q` inside triangle `(v0, v1, v2)`.
+/// Strictly zero heap allocations.
+@inline
+pub fn face_barycentric_coords(v0: Point2, v1: Point2, v2: Point2, q: Point2) -> (f64, f64, f64) {
+    let det: f64 = (v1.y - v2.y) * (v0.x - v2.x) + (v2.x - v1.x) * (v0.y - v2.y)
+    let l0: f64 = ((v1.y - v2.y) * (q.x - v2.x) + (v2.x - v1.x) * (q.y - v2.y)) / det
+    let l1: f64 = ((v2.y - v0.y) * (q.x - v2.x) + (v0.x - v2.x) * (q.y - v2.y)) / det
+    let l2: f64 = 1.0 - l0 - l1
+    (l0, l1, l2)
+}
+
+@inline
+priv fn two_point_weights(p0: Point2, p1: Point2, q: Point2) -> (f64, f64) {
+    let rel: f64 = project_point(p0, p1, q).relative_position()
+    (1.0 - rel, rel)
+}
+
+/// Zero-allocation barycentric weight lookup over a DCEL.
+pub fn barycentric_weights_core(dcel: Dcel, hint: VertexHandle, q: Point2) -> BarycentricWeights {
+    match locate_with_hint_core(dcel, q, hint) {
+        PositionInTriangulation.OnVertex(v) => BarycentricWeights {
+            len: 1u8,
+            v0: v,
+            v1: VertexHandle.new(0u32),
+            v2: VertexHandle.new(0u32),
+            w0: 1.0,
+            w1: 0.0,
+            w2: 0.0,
+        },
+        PositionInTriangulation.OnEdge(e) => {
+            let v0: VertexHandle = dcel.from(e)
+            let v1: VertexHandle = dcel.to(e)
+            let (w0, w1): (f64, f64) = two_point_weights(dcel.vertex_pos(v0), dcel.vertex_pos(v1), q)
+            BarycentricWeights {
+                len: 2u8,
+                v0: v0,
+                v1: v1,
+                v2: VertexHandle.new(0u32),
+                w0: w0,
+                w1: w1,
+                w2: 0.0,
+            }
+        }
+        PositionInTriangulation.OnFace(f) => {
+            let vs: [VertexHandle; 3] = dcel.face_vertices(f)
+            let ps: [Point2; 3] = [
+                dcel.vertex_pos(vs[0u64]),
+                dcel.vertex_pos(vs[1u64]),
+                dcel.vertex_pos(vs[2u64]),
+            ]
+            let (w0, w1, w2): (f64, f64, f64) = face_barycentric_coords(ps[0u64], ps[1u64], ps[2u64], q)
+            BarycentricWeights {
+                len: 3u8,
+                v0: vs[0u64],
+                v1: vs[1u64],
+                v2: vs[2u64],
+                w0: w0,
+                w1: w1,
+                w2: w2,
+            }
+        }
+        _ => BarycentricWeights.empty(),
+    }
+}
+
+/// Zero-allocation barycentric weights at `point` on a `DelaunayTriangulation`.
+@inline
+pub fn DelaunayTriangulation.barycentric_weights(
+    dt: DelaunayTriangulation,
+    point: Point2,
+) -> BarycentricWeights {
+    barycentric_weights_core(dt.dcel, VertexHandle.new(dt.last_hint), point)
+}
+
+/// Zero-allocation barycentric interpolation at `point` using a callback `f(v) -> f64`.
+/// Returns `.None` if `point` lies outside the convex hull.
+pub fn DelaunayTriangulation.barycentric_interpolation(
+    dt: DelaunayTriangulation,
+    point: Point2,
+    f: |VertexHandle| -> f64,
+) -> Option<f64> {
+    let bw: BarycentricWeights = dt.barycentric_weights(point)
+    if bw.len == 0u8 {
+        return .None
+    }
+    if bw.len == 1u8 {
+        return .Some(f(bw.v0))
+    }
+    if bw.len == 2u8 {
+        return .Some(f(bw.v0) * bw.w0 + f(bw.v1) * bw.w1)
+    }
+    .Some(f(bw.v0) * bw.w0 + f(bw.v1) * bw.w1 + f(bw.v2) * bw.w2)
+}
+
+/// Zero-allocation barycentric interpolation at `point` indexing into vertex values slice.
+@inline
+pub fn DelaunayTriangulation.barycentric_interpolate(
+    dt: DelaunayTriangulation,
+    point: Point2,
+    values: [f64],
+) -> Option<f64> {
+    let bw: BarycentricWeights = dt.barycentric_weights(point)
+    if bw.len == 0u8 {
+        return .None
+    }
+    if bw.len == 1u8 {
+        return .Some(values[bw.v0.index()])
+    }
+    if bw.len == 2u8 {
+        return .Some(values[bw.v0.index()] * bw.w0 + values[bw.v1.index()] * bw.w1)
+    }
+    .Some(
+        values[bw.v0.index()] * bw.w0
+            + values[bw.v1.index()] * bw.w1
+            + values[bw.v2.index()] * bw.w2,
+    )
+}
+
+/// Zero-allocation barycentric weights at `point` on a `ConstrainedDelaunayTriangulation`.
+@inline
+pub fn ConstrainedDelaunayTriangulation.barycentric_weights(
+    cdt: ConstrainedDelaunayTriangulation,
+    point: Point2,
+) -> BarycentricWeights {
+    barycentric_weights_core(cdt.dcel, VertexHandle.new(cdt.last_hint), point)
+}
+
+/// Zero-allocation barycentric interpolation on a `ConstrainedDelaunayTriangulation`.
+pub fn ConstrainedDelaunayTriangulation.barycentric_interpolation(
+    cdt: ConstrainedDelaunayTriangulation,
+    point: Point2,
+    f: |VertexHandle| -> f64,
+) -> Option<f64> {
+    let bw: BarycentricWeights = cdt.barycentric_weights(point)
+    if bw.len == 0u8 {
+        return .None
+    }
+    if bw.len == 1u8 {
+        return .Some(f(bw.v0))
+    }
+    if bw.len == 2u8 {
+        return .Some(f(bw.v0) * bw.w0 + f(bw.v1) * bw.w1)
+    }
+    .Some(f(bw.v0) * bw.w0 + f(bw.v1) * bw.w1 + f(bw.v2) * bw.w2)
+}
+
+// --- Sibson Natural-Neighbor Interpolation ---
+
+/// Simulates Bowyer-Watson flip discovery to identify the natural-neighbor boundary loop around `q`.
+priv fn nn_inspect_flips(
+    dcel: Dcel,
+    mut result: Vec<DirectedEdgeHandle>,
+    mut buffer: Vec<DirectedEdgeHandle>,
+    edge_to_validate: DirectedEdgeHandle,
+    q: Point2,
+) {
+    buffer.clear()
+    buffer.push(edge_to_validate)
+    while !buffer.is_empty() {
+        let edge: DirectedEdgeHandle = buffer.try_pop() ?? DirectedEdgeHandle.new(0u32)
+        let should_flip: bool = if !dcel.is_outer_edge(edge) {
+            let v2: Point2 = dcel.vertex_pos(dcel.from(dcel.prev(edge)))
+            let v1: Point2 = dcel.vertex_pos(dcel.from(edge))
+            let v0: Point2 = dcel.vertex_pos(dcel.to(edge))
+            let fl: bool = contained_in_circumference(v2, v1, v0, q)
+            if fl {
+                buffer.push(dcel.next(edge).rev())
+                buffer.push(dcel.prev(edge).rev())
+            }
+            fl
+        } else {
+            false
+        }
+        if !should_flip {
+            result.push(edge.rev())
+        }
+    }
+}
+
+priv fn get_natural_neighbor_edges(
+    dt: DelaunayTriangulation,
+    q: Point2,
+) -> Vec<DirectedEdgeHandle> {
+    let result: Vec<DirectedEdgeHandle> = Vec.new<DirectedEdgeHandle>()
+    let buffer: Vec<DirectedEdgeHandle> = Vec.new<DirectedEdgeHandle>()
+    match dt.locate(q) {
+        PositionInTriangulation.OnFace(f) => {
+            let edges: [DirectedEdgeHandle; 3] = dt.dcel.face_edges(f)
+            nn_inspect_flips(dt.dcel, mut result, mut buffer, edges[2u64].rev(), q)
+            nn_inspect_flips(dt.dcel, mut result, mut buffer, edges[1u64].rev(), q)
+            nn_inspect_flips(dt.dcel, mut result, mut buffer, edges[0u64].rev(), q)
+        }
+        PositionInTriangulation.OnEdge(e) => {
+            if dt.dcel.is_part_of_convex_hull(e) {
+                result.push(e)
+                result.push(e.rev())
+                return result
+            }
+            nn_inspect_flips(dt.dcel, mut result, mut buffer, e, q)
+            nn_inspect_flips(dt.dcel, mut result, mut buffer, e.rev(), q)
+        }
+        PositionInTriangulation.OnVertex(v) => {
+            let oe: DirectedEdgeHandle = dt.dcel.vertex_out_edge(v) ?? DirectedEdgeHandle.new(0u32)
+            result.push(oe)
+        }
+        _ => {}
+    }
+    // Reverse in-place so natural-neighbor edges are in clockwise chain order
+    let n: u64 = result.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo + 1u64 < hi {
+        hi = hi - 1u64
+        result.swap(lo, hi)
+        lo = lo + 1u64
+    }
+    result
+}
+
+/// Computes Sibson natural-neighbor vertices and normalized weights (summing to 1.0) at `q`.
+/// Returns an empty `Vec` if `q` lies outside the convex hull.
+pub fn DelaunayTriangulation.natural_neighbor_weights(
+    dt: DelaunayTriangulation,
+    q: Point2,
+) -> Vec<NaturalNeighborWeight> {
+    let out: Vec<NaturalNeighborWeight> = Vec.new<NaturalNeighborWeight>()
+    let nns: Vec<DirectedEdgeHandle> = get_natural_neighbor_edges(dt, q)
+    let m: u64 = nns.len()
+    if m == 0u64 {
+        return out
+    }
+    if m == 1u64 {
+        let v: VertexHandle = if dt.dcel.num_directed_edges() > 0u64 {
+            dt.dcel.from(nns[0u64])
+        } else {
+            VertexHandle.new(0u32)
+        }
+        out.push(NaturalNeighborWeight { vertex: v, weight: 1.0 })
+        return out
+    }
+    if m == 2u64 {
+        let v0: VertexHandle = dt.dcel.from(nns[0u64])
+        let v1: VertexHandle = dt.dcel.from(nns[1u64])
+        let (w0, w1): (f64, f64) = two_point_weights(dt.vertex_pos(v0), dt.vertex_pos(v1), q)
+        out.push(NaturalNeighborWeight { vertex: v0, weight: w0 })
+        out.push(NaturalNeighborWeight { vertex: v1, weight: w1 })
+        return out
+    }
+
+    let insertion_cell: Vec<Point2> = Vec.with_capacity<Point2>(m)
+    for i in 0u64..m {
+        let e: DirectedEdgeHandle = nns[i]
+        let p_from: Point2 = dt.vertex_pos(dt.dcel.from(e))
+        let p_to: Point2 = dt.vertex_pos(dt.dcel.to(e))
+        insertion_cell.push(circumcenter(p_to.sub(q), p_from.sub(q), Point2.origin()))
+    }
+
+    let total_area: f64 = 0.0
+    let last_edge: DirectedEdgeHandle = nns[m - 1u64]
+    let last_pt: Point2 = insertion_cell[m - 1u64]
+
+    for i in 0u64..m {
+        let stop_edge: DirectedEdgeHandle = nns[i]
+        let first_pt: Point2 = insertion_cell[i]
+        let pos_area: f64 = first_pt.x * last_pt.y
+        let neg_area: f64 = first_pt.y * last_pt.x
+
+        let stop_rev: DirectedEdgeHandle = stop_edge.rev()
+        while true {
+            let f: FaceHandle = dt.dcel.face_of(last_edge)
+            let fps: [Point2; 3] = dt.dcel.face_positions(f)
+            let cur_pt: Point2 = circumcenter(fps[0u64].sub(q), fps[1u64].sub(q), fps[2u64].sub(q))
+
+            pos_area = pos_area + last_pt.x * cur_pt.y
+            neg_area = neg_area + last_pt.y * cur_pt.x
+
+            last_edge = dt.dcel.next(last_edge).rev()
+            last_pt = cur_pt
+
+            if last_edge == stop_rev {
+                pos_area = pos_area + cur_pt.x * first_pt.y
+                neg_area = neg_area + cur_pt.y * first_pt.x
+                break
+            }
+        }
+
+        let poly_area: f64 = pos_area - neg_area
+        total_area = total_area + poly_area
+        out.push(NaturalNeighborWeight { vertex: dt.dcel.from(stop_edge), weight: poly_area })
+
+        last_pt = first_pt
+        last_edge = stop_edge
+    }
+
+    for i in 0u64..out.len() {
+        let item: NaturalNeighborWeight = out[i]
+        out[i] = NaturalNeighborWeight { vertex: item.vertex, weight: item.weight / total_area }
+    }
+    out
+}
+
+/// Performs Sibson C0 natural-neighbor interpolation at `q` using callback `f(v) -> f64`.
+/// Returns `.None` if `q` lies outside the convex hull.
+pub fn DelaunayTriangulation.natural_neighbor(
+    dt: DelaunayTriangulation,
+    point: Point2,
+    f: |VertexHandle| -> f64,
+) -> Option<f64> {
+    let ws: Vec<NaturalNeighborWeight> = dt.natural_neighbor_weights(point)
+    if ws.is_empty() {
+        return .None
+    }
+    let acc: f64 = 0.0
+    for i in 0u64..ws.len() {
+        let w: NaturalNeighborWeight = ws[i]
+        acc = acc + f(w.vertex) * w.weight
+    }
+    .Some(acc)
+}
+
+/// Performs Sibson C0 natural-neighbor interpolation at `q` using vertex value slice `values`.
+pub fn DelaunayTriangulation.natural_neighbor_interpolate(
+    dt: DelaunayTriangulation,
+    point: Point2,
+    values: [f64],
+) -> Option<f64> {
+    let ws: Vec<NaturalNeighborWeight> = dt.natural_neighbor_weights(point)
+    if ws.is_empty() {
+        return .None
+    }
+    let acc: f64 = 0.0
+    for i in 0u64..ws.len() {
+        let w: NaturalNeighborWeight = ws[i]
+        acc = acc + values[w.vertex.index()] * w.weight
+    }
+    .Some(acc)
+}
+
+/// Estimates the 2D height-field gradient `[dz/dx, dz/dy]` at vertex `v` from adjacent triangle normals.
+pub fn DelaunayTriangulation.estimate_gradient(
+    dt: DelaunayTriangulation,
+    v: VertexHandle,
+    values: [f64],
+) -> [f64; 2] {
+    let vp: Point2 = dt.vertex_pos(v)
+    let vz: f64 = values[v.index()]
+    let outs: Vec<DirectedEdgeHandle> = dt.out_edges(v)
+    let n: u64 = outs.len()
+    if n < 2u64 {
+        return [0.0, 0.0]
+    }
+    let nx: f64 = 0.0
+    let ny: f64 = 0.0
+    let nz: f64 = 0.0
+    for i in 0u64..n {
+        let v0: VertexHandle = dt.dcel.to(outs[i])
+        let v1: VertexHandle = dt.dcel.to(outs[if i + 1u64 == n { 0u64 } else { i + 1u64 }])
+        let p0: Point2 = dt.vertex_pos(v0)
+        let p1: Point2 = dt.vertex_pos(v1)
+        let d0x: f64 = p0.x - vp.x
+        let d0y: f64 = p0.y - vp.y
+        let d0z: f64 = values[v0.index()] - vz
+        let d1x: f64 = p1.x - vp.x
+        let d1y: f64 = p1.y - vp.y
+        let d1z: f64 = values[v1.index()] - vz
+
+        let cx: f64 = d0y * d1z - d0z * d1y
+        let cy: f64 = d0z * d1x - d0x * d1z
+        let cz: f64 = d0x * d1y - d0y * d1x
+        if cz > 0.0 {
+            nx = nx + cx
+            ny = ny + cy
+            nz = nz + cz
+        }
+    }
+    if nz != 0.0 {
+        [-nx / nz, -ny / nz]
+    } else {
+        [0.0, 0.0]
+    }
+}

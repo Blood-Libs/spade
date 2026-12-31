@@ -1,0 +1,403 @@
+/// Flat-arena DCEL topological mutations (insertion, split, flip, vertex isolation & removal).
+namespace spade
+
+/// Intermediate state returned by vertex isolation prior to cleanup.
+pub struct IsolateVertexResult {
+    pub new_edges: Vec<UndirectedEdgeHandle>,
+    pub smallest_new_edge: UndirectedEdgeHandle,
+    pub edges_to_remove: Vec<UndirectedEdgeHandle>,
+    pub faces_to_remove: Vec<FaceHandle>,
+}
+
+@inline
+pub fn IsolateVertexResult.is_new_edge(res: IsolateVertexResult, e: UndirectedEdgeHandle) -> bool {
+    e.idx >= res.smallest_new_edge.idx
+}
+
+/// Appends an unconnected vertex and returns its handle.
+pub fn dcel_append_vertex(mut dcel: Dcel, pos: Point2) -> VertexHandle {
+    let idx: u32 = dcel.vertices.len().to_u32()
+    dcel.vertices.push(VertexEntry { pos: pos, out_edge: NO_HANDLE })
+    VertexHandle.new(idx)
+}
+
+/// Connects the first two vertices with a single degenerate edge on the outer face.
+pub fn dcel_setup_initial_two_vertices(
+    mut dcel: Dcel,
+    v0: VertexHandle,
+    v1: VertexHandle,
+) {
+    let e0: u32 = 0u32
+    let e1: u32 = 1u32
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: e1, prev: e1, face: 0u32, origin: v0.idx },
+        h1: HalfEdgeEntry { next: e0, prev: e0, face: 0u32, origin: v1.idx },
+        is_constraint: false,
+    })
+    dcel.set_vertex_out(v0, e0)
+    dcel.set_vertex_out(v1, e1)
+    dcel.set_face_edge(OUTER_FACE, e0)
+}
+
+/// Inserts an unconnected vertex `v` strictly inside inner triangle `f0`.
+pub fn dcel_insert_into_triangle(
+    mut dcel: Dcel,
+    v: VertexHandle,
+    f0: FaceHandle,
+) -> VertexHandle {
+    let e0: DirectedEdgeHandle = DirectedEdgeHandle.new(dcel.faces[f0.index()].adjacent_edge)
+    let e1: DirectedEdgeHandle = dcel.next(e0)
+    let e2: DirectedEdgeHandle = dcel.next(e1)
+    let base_e: u32 = dcel.edges.len().to_u32()
+    let e3: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(base_e)
+    let e4: DirectedEdgeHandle = e3.rev()
+    let e5: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(base_e + 1u32)
+    let e6: DirectedEdgeHandle = e5.rev()
+    let e7: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(base_e + 2u32)
+    let e8: DirectedEdgeHandle = e7.rev()
+
+    let v0: u32 = dcel.he(e0).origin
+    let v1: u32 = dcel.he(e1).origin
+    let v2: u32 = dcel.he(e2).origin
+
+    let base_f: u32 = dcel.faces.len().to_u32()
+    let f1: u32 = base_f
+    let f2: u32 = base_f + 1u32
+    dcel.faces.push(FaceEntry { adjacent_edge: e1.idx })
+    dcel.faces.push(FaceEntry { adjacent_edge: e2.idx })
+
+    dcel.set_vertex_out(v, e4.idx)
+
+    dcel.set_he_prev(e0, e8.idx)
+    dcel.set_he_next(e0, e3.idx)
+    dcel.set_he_prev(e1, e4.idx)
+    dcel.set_he_next(e1, e5.idx)
+    dcel.set_he_face(e1, f1)
+    dcel.set_he_prev(e2, e6.idx)
+    dcel.set_he_next(e2, e7.idx)
+    dcel.set_he_face(e2, f2)
+
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: e8.idx, prev: e0.idx, face: f0.idx, origin: v1 },
+        h1: HalfEdgeEntry { next: e1.idx, prev: e5.idx, face: f1, origin: v.idx },
+        is_constraint: false,
+    })
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: e4.idx, prev: e1.idx, face: f1, origin: v2 },
+        h1: HalfEdgeEntry { next: e2.idx, prev: e7.idx, face: f2, origin: v.idx },
+        is_constraint: false,
+    })
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: e6.idx, prev: e2.idx, face: f2, origin: v0 },
+        h1: HalfEdgeEntry { next: e0.idx, prev: e3.idx, face: f0.idx, origin: v.idx },
+        is_constraint: false,
+    })
+    v
+}
+
+/// Creates a new triangle face adjacent to outer hull edge `edge` with apex `new_v`.
+pub fn dcel_create_new_face_adjacent_to_edge(
+    mut dcel: Dcel,
+    edge: DirectedEdgeHandle,
+    new_v: VertexHandle,
+) -> VertexHandle {
+    let e_entry: HalfEdgeEntry = dcel.he(edge)
+    let edge_from: u32 = e_entry.origin
+    let edge_to: u32 = dcel.to(edge).idx
+
+    let base_e: u32 = dcel.edges.len().to_u32()
+    let nn_norm: u32 = base_e << 1u32
+    let nn_rev: u32 = nn_norm | 1u32
+    let np_norm: u32 = (base_e + 1u32) << 1u32
+    let np_rev: u32 = np_norm | 1u32
+
+    let nf: u32 = dcel.faces.len().to_u32()
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: np_norm, prev: edge.idx, face: nf, origin: edge_to },
+        h1: HalfEdgeEntry { next: e_entry.next, prev: np_rev, face: e_entry.face, origin: new_v.idx },
+        is_constraint: false,
+    })
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: edge.idx, prev: nn_norm, face: nf, origin: new_v.idx },
+        h1: HalfEdgeEntry { next: nn_rev, prev: e_entry.prev, face: e_entry.face, origin: edge_from },
+        is_constraint: false,
+    })
+    dcel.faces.push(FaceEntry { adjacent_edge: edge.idx })
+    dcel.set_vertex_out(new_v, np_norm)
+    dcel.set_he(edge, HalfEdgeEntry {
+        next: nn_norm,
+        prev: np_norm,
+        face: nf,
+        origin: e_entry.origin,
+    })
+    dcel.set_face_edge(FaceHandle.new(e_entry.face), np_rev)
+    dcel.set_he_prev(DirectedEdgeHandle.new(e_entry.next), nn_rev)
+    dcel.set_he_next(DirectedEdgeHandle.new(e_entry.prev), np_rev)
+    new_v
+}
+
+/// Closes a single triangle between outer-face edge `edge` and `edge.next()`.
+/// Returns the new outer-face directed edge.
+pub fn dcel_create_single_face_between_edge_and_next(
+    mut dcel: Dcel,
+    edge: DirectedEdgeHandle,
+) -> DirectedEdgeHandle {
+    let e_entry: HalfEdgeEntry = dcel.he(edge)
+    let next_h: DirectedEdgeHandle = DirectedEdgeHandle.new(e_entry.next)
+    let next_entry: HalfEdgeEntry = dcel.he(next_h)
+    let next_to: u32 = dcel.to(next_h).idx
+
+    let nf: u32 = dcel.faces.len().to_u32()
+    let ne_u: u32 = dcel.edges.len().to_u32()
+    let inner_h: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(ne_u)
+    let outer_h: DirectedEdgeHandle = inner_h.rev()
+
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: edge.idx, prev: e_entry.next, face: nf, origin: next_to },
+        h1: HalfEdgeEntry {
+            next: next_entry.next,
+            prev: e_entry.prev,
+            face: 0u32,
+            origin: e_entry.origin,
+        },
+        is_constraint: false,
+    })
+    dcel.faces.push(FaceEntry { adjacent_edge: inner_h.idx })
+
+    dcel.set_he_next(DirectedEdgeHandle.new(e_entry.prev), outer_h.idx)
+    dcel.set_he_prev(edge, inner_h.idx)
+    dcel.set_he_next(next_h, inner_h.idx)
+    dcel.set_he_prev(DirectedEdgeHandle.new(next_entry.next), outer_h.idx)
+    dcel.set_he_face(edge, nf)
+    dcel.set_he_face(next_h, nf)
+    dcel.set_face_edge(OUTER_FACE, outer_h.idx)
+
+    outer_h
+}
+
+/// Extends a degenerate collinear line triangulation past `end_v` with `new_v`.
+pub fn dcel_extend_line(
+    mut dcel: Dcel,
+    end_v: VertexHandle,
+    new_v: VertexHandle,
+) -> VertexHandle {
+    let out_edge: DirectedEdgeHandle = DirectedEdgeHandle.new(dcel.vertices[end_v.index()].out_edge)
+    let in_edge: DirectedEdgeHandle = out_edge.rev()
+    let face_idx: u32 = dcel.he(out_edge).face
+
+    let ne_u: u32 = dcel.edges.len().to_u32()
+    let new_e: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(ne_u)
+    let new_er: DirectedEdgeHandle = new_e.rev()
+
+    dcel.set_he_prev(out_edge, new_e.idx)
+    dcel.set_he_next(in_edge, new_er.idx)
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: out_edge.idx, prev: new_er.idx, face: face_idx, origin: new_v.idx },
+        h1: HalfEdgeEntry { next: new_e.idx, prev: in_edge.idx, face: face_idx, origin: end_v.idx },
+        is_constraint: false,
+    })
+    dcel.set_vertex_out(new_v, new_e.idx)
+    new_v
+}
+
+/// Splits an edge inside a degenerate collinear triangulation. Returns `[first_part, second_part]`.
+pub fn dcel_split_edge_collinear(
+    mut dcel: Dcel,
+    edge: DirectedEdgeHandle,
+    new_v: VertexHandle,
+) -> [DirectedEdgeHandle; 2] {
+    let rev: DirectedEdgeHandle = edge.rev()
+    let ne_u: u32 = dcel.edges.len().to_u32()
+    let new_e: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(ne_u)
+    let new_er: DirectedEdgeHandle = new_e.rev()
+
+    let edge_next: DirectedEdgeHandle = dcel.next(edge)
+    let rev_prev: DirectedEdgeHandle = dcel.prev(rev)
+    let to_v: VertexHandle = dcel.to(edge)
+    let face_idx: u32 = dcel.he(edge).face
+    let is_isolated: bool = edge_next == rev
+
+    dcel.set_he_next(edge, new_e.idx)
+    dcel.set_he_prev(rev, new_er.idx)
+    dcel.set_he_origin(rev, new_v.idx)
+    dcel.set_vertex_out(to_v, new_er.idx)
+
+    let new_e_next: u32 = if is_isolated { new_er.idx } else { edge_next.idx }
+    let new_er_prev: u32 = if is_isolated { new_e.idx } else { rev_prev.idx }
+    if !is_isolated {
+        dcel.set_he_prev(edge_next, new_e.idx)
+        dcel.set_he_next(rev_prev, new_er.idx)
+    }
+
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: new_e_next, prev: edge.idx, face: face_idx, origin: new_v.idx },
+        h1: HalfEdgeEntry { next: rev.idx, prev: new_er_prev, face: face_idx, origin: to_v.idx },
+        is_constraint: false,
+    })
+    dcel.set_vertex_out(new_v, new_e.idx)
+    [edge, new_e]
+}
+
+/// Splits a hull edge (where `edge_handle` is the inner half-edge and its twin is on the outer face).
+pub fn dcel_split_half_edge(
+    mut dcel: Dcel,
+    edge_handle: DirectedEdgeHandle,
+    new_v: VertexHandle,
+) -> [DirectedEdgeHandle; 2] {
+    let v_opp: u32 = dcel.from(dcel.prev(edge_handle)).idx
+    let to_v: VertexHandle = dcel.to(edge_handle)
+    let edge_next: DirectedEdgeHandle = dcel.next(edge_handle)
+    let edge_prev: DirectedEdgeHandle = dcel.prev(edge_handle)
+    let edge_twin: DirectedEdgeHandle = edge_handle.rev()
+    let edge_twin_prev: DirectedEdgeHandle = dcel.prev(edge_twin)
+    let edge_twin_face: u32 = dcel.he(edge_twin).face
+    let f1: u32 = dcel.he(edge_handle).face
+    let nf: u32 = dcel.faces.len().to_u32()
+
+    let base_e: u32 = dcel.edges.len().to_u32()
+    let e1: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(base_e)
+    let t1: DirectedEdgeHandle = e1.rev()
+    let e2: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(base_e + 1u32)
+    let t2: DirectedEdgeHandle = e2.rev()
+
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: e2.idx, prev: edge_next.idx, face: nf, origin: v_opp },
+        h1: HalfEdgeEntry { next: edge_prev.idx, prev: edge_handle.idx, face: f1, origin: new_v.idx },
+        is_constraint: false,
+    })
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: edge_next.idx, prev: e1.idx, face: nf, origin: new_v.idx },
+        h1: HalfEdgeEntry {
+            next: edge_twin.idx,
+            prev: edge_twin_prev.idx,
+            face: edge_twin_face,
+            origin: to_v.idx,
+        },
+        is_constraint: false,
+    })
+    dcel.faces.push(FaceEntry { adjacent_edge: e2.idx })
+    dcel.set_vertex_out(new_v, e2.idx)
+
+    dcel.set_he_next(edge_twin_prev, t2.idx)
+    dcel.set_he_prev(edge_next, e2.idx)
+    dcel.set_he_prev(edge_prev, t1.idx)
+    dcel.set_he_prev(edge_twin, t2.idx)
+    dcel.set_he_next(edge_next, e1.idx)
+    dcel.set_he_next(edge_handle, t1.idx)
+    dcel.set_he_face(edge_next, nf)
+    dcel.set_he_origin(edge_twin, new_v.idx)
+    dcel.set_vertex_out(to_v, t2.idx)
+    dcel.set_face_edge(FaceHandle.new(f1), edge_handle.idx)
+
+    [edge_handle, e2]
+}
+
+/// Splits an interior edge shared by two triangles, creating 3 new undirected edges and 2 faces.
+pub fn dcel_split_edge(
+    mut dcel: Dcel,
+    edge_handle: DirectedEdgeHandle,
+    new_v: VertexHandle,
+) -> [DirectedEdgeHandle; 2] {
+    let e0: DirectedEdgeHandle = edge_handle
+    let t0: DirectedEdgeHandle = e0.rev()
+    let he_e0: HalfEdgeEntry = dcel.he(e0)
+    let he_t0: HalfEdgeEntry = dcel.he(t0)
+
+    let f0: u32 = he_e0.face
+    let f1: u32 = he_t0.face
+    let base_f: u32 = dcel.faces.len().to_u32()
+    let f2: u32 = base_f
+    let f3: u32 = base_f + 1u32
+
+    let base_e: u32 = dcel.edges.len().to_u32()
+    let e1: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(base_e)
+    let t1: DirectedEdgeHandle = e1.rev()
+    let e2: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(base_e + 1u32)
+    let t2: DirectedEdgeHandle = e2.rev()
+    let e3: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(base_e + 2u32)
+    let t3: DirectedEdgeHandle = e3.rev()
+
+    let ep: DirectedEdgeHandle = DirectedEdgeHandle.new(he_e0.prev)
+    let en: DirectedEdgeHandle = DirectedEdgeHandle.new(he_e0.next)
+    let tn: DirectedEdgeHandle = DirectedEdgeHandle.new(he_t0.next)
+    let tp: DirectedEdgeHandle = DirectedEdgeHandle.new(he_t0.prev)
+
+    let v0: u32 = new_v.idx
+    let v1: u32 = he_e0.origin
+    let v2: u32 = dcel.he(tp).origin
+    let v3: u32 = he_t0.origin
+    let v4: u32 = dcel.he(ep).origin
+
+    dcel.set_he(e0, HalfEdgeEntry { next: t3.idx, prev: ep.idx, face: f0, origin: v1 })
+    dcel.set_he(t0, HalfEdgeEntry { next: tn.idx, prev: e1.idx, face: f1, origin: v0 })
+
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: t0.idx, prev: tn.idx, face: f1, origin: v2 },
+        h1: HalfEdgeEntry { next: tp.idx, prev: e2.idx, face: f2, origin: v0 },
+        is_constraint: false,
+    })
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: t1.idx, prev: tp.idx, face: f2, origin: v3 },
+        h1: HalfEdgeEntry { next: en.idx, prev: e3.idx, face: f3, origin: v0 },
+        is_constraint: false,
+    })
+    dcel.edges.push(EdgeEntry {
+        h0: HalfEdgeEntry { next: t2.idx, prev: en.idx, face: f3, origin: v4 },
+        h1: HalfEdgeEntry { next: ep.idx, prev: e0.idx, face: f0, origin: v0 },
+        is_constraint: false,
+    })
+
+    dcel.set_he_next(en, e3.idx)
+    dcel.set_he_prev(en, t2.idx)
+    dcel.set_he_face(en, f3)
+
+    dcel.set_he_next(tp, e2.idx)
+    dcel.set_he_prev(tp, t1.idx)
+    dcel.set_he_face(tp, f2)
+
+    dcel.set_he_next(tn, e1.idx)
+    dcel.set_he_prev(ep, t3.idx)
+
+    dcel.set_vertex_out(new_v, t0.idx)
+    dcel.set_vertex_out(VertexHandle.new(v3), e2.idx)
+
+    dcel.set_face_edge(FaceHandle.new(f0), e0.idx)
+    dcel.set_face_edge(FaceHandle.new(f1), e1.idx)
+    dcel.faces.push(FaceEntry { adjacent_edge: e2.idx })
+    dcel.faces.push(FaceEntry { adjacent_edge: e3.idx })
+
+    [e0, e2.rev()]
+}
+
+/// Flips an interior undirected edge clockwise in place.
+pub fn dcel_flip_cw(mut dcel: Dcel, edge_u: UndirectedEdgeHandle) {
+    let e: DirectedEdgeHandle = edge_u.as_directed()
+    let t: DirectedEdgeHandle = e.rev()
+    let ee: HalfEdgeEntry = dcel.he(e)
+    let te: HalfEdgeEntry = dcel.he(t)
+    let en: DirectedEdgeHandle = DirectedEdgeHandle.new(ee.next)
+    let ep: DirectedEdgeHandle = DirectedEdgeHandle.new(ee.prev)
+    let tn: DirectedEdgeHandle = DirectedEdgeHandle.new(te.next)
+    let tp: DirectedEdgeHandle = DirectedEdgeHandle.new(te.prev)
+    let new_e_orig: u32 = dcel.he(ep).origin
+    let new_t_orig: u32 = dcel.he(tp).origin
+
+    dcel.set_he_next(en, e.idx)
+    dcel.set_he_prev(en, tp.idx)
+    dcel.set_he(e, HalfEdgeEntry { next: tp.idx, prev: en.idx, face: ee.face, origin: new_e_orig })
+    dcel.set_he_next(tp, en.idx)
+    dcel.set_he_prev(tp, e.idx)
+    dcel.set_he_face(tp, ee.face)
+
+    dcel.set_he_next(tn, t.idx)
+    dcel.set_he_prev(tn, ep.idx)
+    dcel.set_he(t, HalfEdgeEntry { next: ep.idx, prev: tn.idx, face: te.face, origin: new_t_orig })
+    dcel.set_he_next(ep, tn.idx)
+    dcel.set_he_prev(ep, t.idx)
+    dcel.set_he_face(ep, te.face)
+
+    dcel.set_vertex_out(VertexHandle.new(ee.origin), tn.idx)
+    dcel.set_vertex_out(VertexHandle.new(te.origin), en.idx)
+    dcel.set_face_edge(FaceHandle.new(ee.face), e.idx)
+    dcel.set_face_edge(FaceHandle.new(te.face), t.idx)
+}

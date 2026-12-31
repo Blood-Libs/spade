@@ -1,0 +1,609 @@
+/// 2D Constrained Delaunay Triangulation (CDT) with constraint edge enforcement, conflict
+/// resolution, splitting, removal, and constrained Lawson legalization.
+namespace spade
+
+/// A two-dimensional Constrained Delaunay Triangulation preserving fixed constraint edges.
+pub struct ConstrainedDelaunayTriangulation {
+    pub dcel: Dcel,
+    priv num_constraints: u64,
+    priv last_hint: u32,
+}
+
+/// Creates an empty CDT.
+pub fn ConstrainedDelaunayTriangulation.new() -> ConstrainedDelaunayTriangulation {
+    ConstrainedDelaunayTriangulation {
+        dcel: Dcel.new(),
+        num_constraints: 0u64,
+        last_hint: 0u32,
+    }
+}
+
+/// Creates an empty CDT with pre-allocated arena capacities.
+pub fn ConstrainedDelaunayTriangulation.with_capacity(
+    num_vertices: u64,
+    num_undirected_edges: u64,
+    num_faces: u64,
+) -> ConstrainedDelaunayTriangulation {
+    ConstrainedDelaunayTriangulation {
+        dcel: Dcel.with_capacity(num_vertices, num_undirected_edges, num_faces),
+        num_constraints: 0u64,
+        last_hint: 0u32,
+    }
+}
+
+/// Converts a `DelaunayTriangulation` into a `ConstrainedDelaunayTriangulation` with 0 constraints.
+pub fn ConstrainedDelaunayTriangulation.from_delaunay(
+    move dt: DelaunayTriangulation,
+) -> ConstrainedDelaunayTriangulation {
+    ConstrainedDelaunayTriangulation {
+        dcel: move dt.dcel,
+        num_constraints: 0u64,
+        last_hint: dt.last_hint,
+    }
+}
+
+/// Clears all vertices, edges, faces, and constraints.
+pub fn ConstrainedDelaunayTriangulation.clear(mut cdt: ConstrainedDelaunayTriangulation) {
+    cdt.dcel.clear()
+    cdt.num_constraints = 0u64
+    cdt.last_hint = 0u32
+}
+
+/// Inserts a point using a spatial hint vertex. Splitting an existing constraint edge keeps both
+/// halves marked as constraints.
+pub fn ConstrainedDelaunayTriangulation.insert_with_hint(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    p: Point2,
+    hint: VertexHandle,
+) -> VertexHandle fails { InsertionError } {
+    validate_point(p)?
+    let (v, delta_c): (VertexHandle, u64) = dcel_insert_point(mut cdt.dcel, p, hint)
+    cdt.num_constraints = cdt.num_constraints + delta_c
+    cdt.last_hint = v.idx
+    v
+}
+
+/// Inserts a point into the CDT.
+pub fn ConstrainedDelaunayTriangulation.insert(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    p: Point2,
+) -> VertexHandle fails { InsertionError } {
+    cdt.insert_with_hint(p, VertexHandle.new(cdt.last_hint))?
+}
+
+/// Bulk-loads points into a CDT with 0 initial constraints.
+pub fn ConstrainedDelaunayTriangulation.bulk_load(
+    points: [Point2],
+) -> ConstrainedDelaunayTriangulation fails { InsertionError } {
+    let dt: DelaunayTriangulation = DelaunayTriangulation.bulk_load(points)?
+    ConstrainedDelaunayTriangulation.from_delaunay(move dt)
+}
+
+/// Bulk-loads points and constraint index pairs `[from_idx, to_idx]`, preserving input vertex handles
+/// (for duplicate-free inputs) and failing with `CdtError.IntersectsConstraint` on crossing constraints.
+pub fn ConstrainedDelaunayTriangulation.bulk_load_cdt(
+    points: [Point2],
+    constraints: [[u64; 2]],
+) -> ConstrainedDelaunayTriangulation fails { InsertionError, CdtError } {
+    let n: u64 = points.len
+    let cdt: ConstrainedDelaunayTriangulation = ConstrainedDelaunayTriangulation.with_capacity(
+        n,
+        n * 3u64,
+        n * 2u64,
+    )
+    let handles: Vec<VertexHandle> = Vec.with_capacity<VertexHandle>(n)
+    for i in 0u64..n {
+        let h: VertexHandle = cdt.insert(points[i])?
+        handles.push(h)
+    }
+    for ci in 0u64..constraints.len {
+        let a: u64 = constraints[ci][0u64]
+        let b: u64 = constraints[ci][1u64]
+        if a >= n || b >= n {
+            fail CdtError.InvalidHandle
+        }
+        let _ = cdt.add_constraint(handles[a], handles[b])?
+    }
+    cdt
+}
+
+@inline
+pub fn ConstrainedDelaunayTriangulation.num_vertices(cdt: ConstrainedDelaunayTriangulation) -> u64 {
+    cdt.dcel.num_vertices()
+}
+
+@inline
+pub fn ConstrainedDelaunayTriangulation.num_inner_faces(cdt: ConstrainedDelaunayTriangulation) -> u64 {
+    cdt.dcel.num_inner_faces()
+}
+
+@inline
+pub fn ConstrainedDelaunayTriangulation.num_undirected_edges(cdt: ConstrainedDelaunayTriangulation) -> u64 {
+    cdt.dcel.num_undirected_edges()
+}
+
+@inline
+pub fn ConstrainedDelaunayTriangulation.num_constraints(cdt: ConstrainedDelaunayTriangulation) -> u64 {
+    cdt.num_constraints
+}
+
+@inline
+pub fn ConstrainedDelaunayTriangulation.is_constraint_edge(
+    cdt: ConstrainedDelaunayTriangulation,
+    edge: UndirectedEdgeHandle,
+) -> bool {
+    cdt.dcel.is_constraint(edge)
+}
+
+@inline
+pub fn ConstrainedDelaunayTriangulation.vertex_pos(
+    cdt: ConstrainedDelaunayTriangulation,
+    v: VertexHandle,
+) -> Point2 {
+    cdt.dcel.vertex_pos(v)
+}
+
+@inline
+pub fn ConstrainedDelaunayTriangulation.locate(
+    cdt: ConstrainedDelaunayTriangulation,
+    point: Point2,
+) -> PositionInTriangulation {
+    locate_with_hint_core(cdt.dcel, point, VertexHandle.new(cdt.last_hint))
+}
+
+@inline
+pub fn ConstrainedDelaunayTriangulation.locate_with_hint(
+    cdt: ConstrainedDelaunayTriangulation,
+    point: Point2,
+    hint: VertexHandle,
+) -> PositionInTriangulation {
+    locate_with_hint_core(cdt.dcel, point, hint)
+}
+
+@inline
+pub fn ConstrainedDelaunayTriangulation.locate_vertex(
+    cdt: ConstrainedDelaunayTriangulation,
+    point: Point2,
+) -> Option<VertexHandle> {
+    match cdt.locate(point) {
+        PositionInTriangulation.OnVertex(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn ConstrainedDelaunayTriangulation.get_edge_from_neighbors(
+    cdt: ConstrainedDelaunayTriangulation,
+    from_v: VertexHandle,
+    to_v: VertexHandle,
+) -> Option<DirectedEdgeHandle> {
+    cdt.dcel.get_edge_from_neighbors(from_v, to_v)
+}
+
+/// Returns `true` if `from_v` and `to_v` are directly connected by a constraint edge.
+pub fn ConstrainedDelaunayTriangulation.exists_constraint(
+    cdt: ConstrainedDelaunayTriangulation,
+    from_v: VertexHandle,
+    to_v: VertexHandle,
+) -> bool {
+    match cdt.dcel.get_edge_from_neighbors(from_v, to_v) {
+        .Some(e) => cdt.dcel.is_constraint(e.as_undirected()),
+        .None => false,
+    }
+}
+
+priv fn tracer_hits_constraint(dcel: Dcel, mut tr: LineTracer) -> bool {
+    while true {
+        let ev: Option<LineIntersection> = tr.next(dcel)
+        match ev {
+            .None => return false,
+            .Some(LineIntersection.EdgeIntersection(e)) => {
+                if dcel.is_constraint(e.as_undirected()) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` iff a constraint from `from_v` to `to_v` does not cross any existing constraint.
+pub fn ConstrainedDelaunayTriangulation.can_add_constraint(
+    cdt: ConstrainedDelaunayTriangulation,
+    from_v: VertexHandle,
+    to_v: VertexHandle,
+) -> bool {
+    if from_v == to_v {
+        return true
+    }
+    let tr: LineTracer = LineTracer.from_handles(cdt.dcel, from_v, to_v)
+    !tracer_hits_constraint(cdt.dcel, mut tr)
+}
+
+/// Returns `true` iff the straight segment `[from_p, to_p]` crosses an existing constraint edge.
+pub fn ConstrainedDelaunayTriangulation.intersects_constraint(
+    cdt: ConstrainedDelaunayTriangulation,
+    from_p: Point2,
+    to_p: Point2,
+) -> bool {
+    let tr: LineTracer = LineTracer.from_points(cdt.dcel, from_p, to_p)
+    tracer_hits_constraint(cdt.dcel, mut tr)
+}
+
+priv fn make_constraint_edge(mut cdt: ConstrainedDelaunayTriangulation, e: UndirectedEdgeHandle) -> bool {
+    if !cdt.dcel.is_constraint(e) {
+        cdt.dcel.set_constraint(e, true)
+        cdt.num_constraints = cdt.num_constraints + 1u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Rotates (flips) ordered conflicting edges into place to form the edge ending at `target_v`,
+/// marks it as a constraint, and legalizes the rotated edges inside the conflict polygon.
+priv fn resolve_conflict_region(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    conflict_edges: Vec<DirectedEdgeHandle>,
+    target_v: VertexHandle,
+) -> Option<DirectedEdgeHandle> {
+    if conflict_edges.is_empty() {
+        return .None
+    }
+    let first: DirectedEdgeHandle = conflict_edges[0u64]
+    let first_border: DirectedEdgeHandle = cdt.dcel.prev(first.rev())
+    let last_border: DirectedEdgeHandle = cdt.dcel.next(first.rev())
+
+    for i in 0u64..conflict_edges.len() {
+        dcel_flip_cw(mut cdt.dcel, conflict_edges[i].as_undirected())
+    }
+
+    let temp_constraints: Vec<UndirectedEdgeHandle> = Vec.new<UndirectedEdgeHandle>()
+    let fb_u: UndirectedEdgeHandle = first_border.as_undirected()
+    if !cdt.dcel.is_constraint(fb_u) {
+        temp_constraints.push(fb_u)
+        cdt.dcel.set_constraint(fb_u, true)
+    }
+    let lb_u: UndirectedEdgeHandle = last_border.as_undirected()
+    if !cdt.dcel.is_constraint(lb_u) {
+        temp_constraints.push(lb_u)
+        cdt.dcel.set_constraint(lb_u, true)
+    }
+
+    let cur: DirectedEdgeHandle = first_border
+    let res: Option<DirectedEdgeHandle> = .None
+    let stop: DirectedEdgeHandle = last_border.rev()
+    while cur != stop {
+        let fixed: DirectedEdgeHandle = cur
+        let next_u: UndirectedEdgeHandle = cdt.dcel.next(cur).as_undirected()
+        let to_v: VertexHandle = cdt.dcel.to(cur)
+        cur = cdt.dcel.ccw(cur)
+        if to_v == target_v {
+            let _ = make_constraint_edge(mut cdt, fixed.as_undirected())
+            res = .Some(fixed)
+        }
+        if !cdt.dcel.is_constraint(next_u) {
+            temp_constraints.push(next_u)
+            cdt.dcel.set_constraint(next_u, true)
+        }
+    }
+
+    let worklist: Vec<UndirectedEdgeHandle> = Vec.with_capacity<UndirectedEdgeHandle>(conflict_edges.len())
+    for i in 0u64..conflict_edges.len() {
+        worklist.push(conflict_edges[i].as_undirected())
+    }
+    dcel_legalize_edges_after_removal(mut cdt.dcel, mut worklist, 0u32)
+
+    for i in 0u64..temp_constraints.len() {
+        cdt.dcel.set_constraint(temp_constraints[i], false)
+    }
+    res
+}
+
+/// Attempts to add a constraint between `from_v` and `to_v`.
+/// Returns all resulting constraint edges, or an empty `Vec` if `from_v == to_v` or if the new
+/// constraint would intersect an existing constraint (leaving the CDT completely unchanged).
+pub fn ConstrainedDelaunayTriangulation.try_add_constraint(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    from_v: VertexHandle,
+    to_v: VertexHandle,
+) -> Vec<DirectedEdgeHandle> {
+    if from_v == to_v {
+        return Vec.new<DirectedEdgeHandle>()
+    }
+    let tr: LineTracer = LineTracer.from_handles(cdt.dcel, from_v, to_v)
+    let group_edges: Vec<Vec<DirectedEdgeHandle>> = Vec.new<Vec<DirectedEdgeHandle>>()
+    let group_is_overlap: Vec<bool> = Vec.new<bool>()
+    let group_target: Vec<u32> = Vec.new<u32>()
+    let cur_edges: Vec<DirectedEdgeHandle> = Vec.new<DirectedEdgeHandle>()
+    let ignore_next_v: bool = false
+
+    while true {
+        let ev: Option<LineIntersection> = tr.next(cdt.dcel)
+        match ev {
+            .None => break,
+            .Some(LineIntersection.EdgeIntersection(e)) => {
+                if cdt.dcel.is_constraint(e.as_undirected()) {
+                    return Vec.new<DirectedEdgeHandle>()
+                }
+                cur_edges.push(e)
+            }
+            .Some(LineIntersection.VertexIntersection(v)) => {
+                if ignore_next_v {
+                    ignore_next_v = false
+                    continue
+                }
+                let taken: Vec<DirectedEdgeHandle> = std.mem.take<Vec<DirectedEdgeHandle>>(mut cur_edges)
+                group_edges.push(move taken)
+                group_is_overlap.push(false)
+                group_target.push(v.idx)
+            }
+            .Some(LineIntersection.EdgeOverlap(e)) => {
+                group_edges.push(Vec.new<DirectedEdgeHandle>())
+                group_is_overlap.push(true)
+                group_target.push(e.idx)
+                ignore_next_v = true
+            }
+        }
+    }
+
+    let out: Vec<DirectedEdgeHandle> = Vec.new<DirectedEdgeHandle>()
+    for gi in 0u64..group_target.len() {
+        if group_is_overlap[gi] {
+            out.push(DirectedEdgeHandle.new(group_target[gi]))
+        } else {
+            let ce: Vec<DirectedEdgeHandle> = std.mem.take<Vec<DirectedEdgeHandle>>(mut group_edges[gi])
+            let target_v: VertexHandle = VertexHandle.new(group_target[gi])
+            let added: Option<DirectedEdgeHandle> = resolve_conflict_region(mut cdt, ce, target_v)
+            if added is .Some(eh) {
+                out.push(eh)
+            }
+        }
+    }
+    for i in 0u64..out.len() {
+        let _ = make_constraint_edge(mut cdt, out[i].as_undirected())
+    }
+    out
+}
+
+/// Adds a constraint between `from_v` and `to_v`. Returns `true` if at least one new constraint
+/// edge was added, `false` if already constrained or `from_v == to_v`. Fails with
+/// `CdtError.IntersectsConstraint` without mutating the triangulation if it crosses an existing
+/// constraint.
+pub fn ConstrainedDelaunayTriangulation.add_constraint(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    from_v: VertexHandle,
+    to_v: VertexHandle,
+) -> bool fails { CdtError } {
+    if from_v == to_v {
+        return false
+    }
+    if from_v.index() >= cdt.num_vertices() || to_v.index() >= cdt.num_vertices() {
+        fail CdtError.InvalidHandle
+    }
+    let before: u64 = cdt.num_constraints
+    let res: Vec<DirectedEdgeHandle> = cdt.try_add_constraint(from_v, to_v)
+    if res.is_empty() {
+        fail CdtError.IntersectsConstraint
+    }
+    cdt.num_constraints != before
+}
+
+/// Inserts both endpoints and adds a constraint between them.
+pub fn ConstrainedDelaunayTriangulation.add_constraint_edge(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    from_p: Point2,
+    to_p: Point2,
+) -> bool fails { InsertionError, CdtError } {
+    let v0: VertexHandle = cdt.insert(from_p)?
+    let v1: VertexHandle = cdt.insert(to_p)?
+    cdt.add_constraint(v0, v1)?
+}
+
+/// Inserts a polyline (or closed polygon when `closed == true`) of constraint edges.
+pub fn ConstrainedDelaunayTriangulation.add_constraint_edges(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    points: [Point2],
+    closed: bool,
+) fails { InsertionError, CdtError } {
+    if points.len == 0u64 {
+        return
+    }
+    let first: VertexHandle = cdt.insert(points[0u64])?
+    let prev: VertexHandle = first
+    let cur: VertexHandle = first
+    for i in 1u64..points.len {
+        cur = cdt.insert(points[i])?
+        let _ = cdt.add_constraint(prev, cur)?
+        prev = cur
+    }
+    if closed && cur != first {
+        let _ = cdt.add_constraint(cur, first)?
+    }
+}
+
+/// Removes a constraint edge by undirected handle, restoring Delaunay property locally.
+pub fn ConstrainedDelaunayTriangulation.remove_constraint_edge(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    edge: UndirectedEdgeHandle,
+) -> bool {
+    if cdt.dcel.is_constraint(edge) {
+        cdt.dcel.set_constraint(edge, false)
+        cdt.num_constraints = cdt.num_constraints - 1u64
+        let _ = dcel_legalize_edge(mut cdt.dcel, edge.as_directed(), true)
+        true
+    } else {
+        false
+    }
+}
+
+/// Removes the constraint between `from_v` and `to_v`, if one exists.
+pub fn ConstrainedDelaunayTriangulation.remove_constraint(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    from_v: VertexHandle,
+    to_v: VertexHandle,
+) -> bool {
+    match cdt.dcel.get_edge_from_neighbors(from_v, to_v) {
+        .Some(e) => cdt.remove_constraint_edge(e.as_undirected()),
+        .None => false,
+    }
+}
+
+/// Removes vertex `v` from the CDT, first unmarking any incident constraint edges.
+pub fn ConstrainedDelaunayTriangulation.remove(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    v: VertexHandle,
+) -> Point2 {
+    let to_unmark: Vec<UndirectedEdgeHandle> = Vec.new<UndirectedEdgeHandle>()
+    if cdt.dcel.vertex_out_edge(v) is .Some(start) {
+        let cur: DirectedEdgeHandle = start
+        while true {
+            let u: UndirectedEdgeHandle = cur.as_undirected()
+            if cdt.dcel.is_constraint(u) {
+                to_unmark.push(u)
+            }
+            cur = cdt.dcel.ccw(cur)
+            if cur == start {
+                break
+            }
+        }
+    }
+    for i in 0u64..to_unmark.len() {
+        let _ = cdt.remove_constraint_edge(to_unmark[i])
+    }
+    let (pos, _): (Point2, Option<VertexHandle>) = dcel_remove_vertex(mut cdt.dcel, v)
+    let nv: u64 = cdt.dcel.num_vertices()
+    if nv == 0u64 {
+        cdt.last_hint = 0u32
+    } else if cdt.last_hint.to_u64() >= nv {
+        cdt.last_hint = (nv - 1u64).to_u32()
+    }
+    pos
+}
+
+/// Adds a constraint between `from_v` and `to_v`, splitting any intersecting existing constraint
+/// edges at their intersection point.
+pub fn ConstrainedDelaunayTriangulation.add_constraint_and_split(
+    mut cdt: ConstrainedDelaunayTriangulation,
+    from_v: VertexHandle,
+    to_v: VertexHandle,
+) -> Vec<DirectedEdgeHandle> {
+    if from_v == to_v {
+        return Vec.new<DirectedEdgeHandle>()
+    }
+    let result: Vec<DirectedEdgeHandle> = Vec.new<DirectedEdgeHandle>()
+    let conflict_edges: Vec<DirectedEdgeHandle> = Vec.new<DirectedEdgeHandle>()
+    let cur_from: VertexHandle = from_v
+    let tr: LineTracer = LineTracer.from_handles(cdt.dcel, cur_from, to_v)
+    let _ = tr.next(cdt.dcel)
+
+    while true {
+        let ev: Option<LineIntersection> = tr.next(cdt.dcel)
+        match ev {
+            .None => break,
+            .Some(LineIntersection.EdgeOverlap(e)) => {
+                result.push(e)
+                cur_from = cdt.dcel.to(e)
+            }
+            .Some(LineIntersection.EdgeIntersection(e_in)) => {
+                if !cdt.dcel.is_constraint(e_in.as_undirected()) {
+                    conflict_edges.push(e_in)
+                    continue
+                }
+                let p0: Point2 = cdt.dcel.vertex_pos(cdt.dcel.from(e_in))
+                let p1: Point2 = cdt.dcel.vertex_pos(cdt.dcel.to(e_in))
+                let fp: Point2 = cdt.dcel.vertex_pos(cur_from)
+                let tp: Point2 = cdt.dcel.vertex_pos(to_v)
+                let split_pos: Point2 = mitigate_underflow(line_line_intersection(p0, p1, fp, tp))
+
+                // Validate split position lies on the conflict edge or its adjacent faces
+                let loc: PositionInTriangulation = cdt.locate_with_hint(split_pos, cdt.dcel.from(e_in))
+                let valid_split: bool = match loc {
+                    PositionInTriangulation.OnEdge(re) => re.as_undirected() == e_in.as_undirected(),
+                    PositionInTriangulation.OnFace(f) => {
+                        f == cdt.dcel.face_of(e_in) || f == cdt.dcel.face_of(e_in.rev())
+                    }
+                    PositionInTriangulation.OutsideOfConvexHull(_) => cdt.dcel.is_part_of_convex_hull(e_in),
+                    _ => false,
+                }
+                let final_v: VertexHandle = if valid_split {
+                    let nv: VertexHandle = dcel_append_vertex(mut cdt.dcel, split_pos)
+                    let parts: [DirectedEdgeHandle; 2] = dcel_insert_on_edge(mut cdt.dcel, e_in, nv)
+                    cdt.num_constraints = cdt.num_constraints + 1u64
+                    cdt.dcel.set_constraint(parts[0u64].as_undirected(), true)
+                    cdt.dcel.set_constraint(parts[1u64].as_undirected(), true)
+                    dcel_legalize_vertex(mut cdt.dcel, nv)
+                    nv
+                } else {
+                    // Fallback to closest endpoint of the conflicting edge
+                    let df: f64 = p0.distance_2(split_pos)
+                    let dt: f64 = p1.distance_2(split_pos)
+                    if dt < df { cdt.dcel.to(e_in) } else { cdt.dcel.from(e_in) }
+                }
+
+                let prev_reg: Vec<DirectedEdgeHandle> = cdt.try_add_constraint(cur_from, final_v)
+                for pi in 0u64..prev_reg.len() {
+                    result.push(prev_reg[pi])
+                }
+                conflict_edges.clear()
+                cur_from = final_v
+                tr = LineTracer.from_handles(cdt.dcel, cur_from, to_v)
+                let _ = tr.next(cdt.dcel)
+            }
+            .Some(LineIntersection.VertexIntersection(v)) => {
+                let taken: Vec<DirectedEdgeHandle> = std.mem.take<Vec<DirectedEdgeHandle>>(mut conflict_edges)
+                let added: Option<DirectedEdgeHandle> = resolve_conflict_region(mut cdt, taken, v)
+                if added is .Some(eh) {
+                    result.push(eh)
+                }
+                cur_from = v
+                tr = LineTracer.from_handles(cdt.dcel, cur_from, to_v)
+                let _ = tr.next(cdt.dcel)
+            }
+        }
+    }
+    for i in 0u64..result.len() {
+        let _ = make_constraint_edge(mut cdt, result[i].as_undirected())
+    }
+    result
+}
+
+/// Verifies CDT topological invariants, constraint counter accuracy, CCW faces, and Delaunay
+/// legality on all unconstrained interior edges.
+pub fn ConstrainedDelaunayTriangulation.verify_invariants(cdt: ConstrainedDelaunayTriangulation) -> bool {
+    if !cdt.dcel.verify_topology() {
+        return false
+    }
+    let count_c: u64 = 0u64
+    let ne: u64 = cdt.num_undirected_edges()
+    for ui in 0u64..ne {
+        let u: UndirectedEdgeHandle = UndirectedEdgeHandle.new(ui.to_u32())
+        if cdt.dcel.is_constraint(u) {
+            count_c = count_c + 1u64
+        } else {
+            let e: DirectedEdgeHandle = u.as_directed()
+            let r: DirectedEdgeHandle = e.rev()
+            if !cdt.dcel.is_outer_edge(e) && !cdt.dcel.is_outer_edge(r) {
+                let opp_l: Point2 = cdt.dcel.vertex_pos(cdt.dcel.from(cdt.dcel.prev(e)))
+                let opp_r: Point2 = cdt.dcel.vertex_pos(cdt.dcel.from(cdt.dcel.prev(r)))
+                let pf: Point2 = cdt.dcel.vertex_pos(cdt.dcel.from(e))
+                let pt: Point2 = cdt.dcel.vertex_pos(cdt.dcel.to(e))
+                if contained_in_circumference(pf, pt, opp_l, opp_r) {
+                    return false
+                }
+            }
+        }
+    }
+    if count_c != cdt.num_constraints {
+        return false
+    }
+    let nf: u64 = cdt.dcel.num_all_faces()
+    for fi in 1u64..nf {
+        let p: [Point2; 3] = cdt.dcel.face_positions(FaceHandle.new(fi.to_u32()))
+        if !side_query(p[0u64], p[1u64], p[2u64]).is_on_left_side() {
+            return false
+        }
+    }
+    true
+}

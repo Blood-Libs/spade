@@ -1,0 +1,287 @@
+/// DCEL vertex removal, hole remeshing, and swap-remove arena compaction.
+namespace spade
+
+/// Swaps `vec[idx]` with last element and pops it (O(1) swap-remove for Copy structs).
+priv fn swap_remove_edge_vec(mut xs: Vec<EdgeEntry>, idx: u64) {
+    let last: u64 = xs.len() - 1u64
+    if idx < last {
+        xs.swap(idx, last)
+    }
+    let _ = xs.try_pop()
+}
+
+priv fn swap_remove_face_vec(mut xs: Vec<FaceEntry>, idx: u64) {
+    let last: u64 = xs.len() - 1u64
+    if idx < last {
+        xs.swap(idx, last)
+    }
+    let _ = xs.try_pop()
+}
+
+priv fn swap_remove_vertex_vec(mut xs: Vec<VertexEntry>, idx: u64) -> VertexEntry {
+    let last: u64 = xs.len() - 1u64
+    if idx < last {
+        xs.swap(idx, last)
+    }
+    xs.try_pop() ?? VertexEntry { pos: Point2.origin(), out_edge: NO_HANDLE }
+}
+
+priv fn fix_handle_swap(mut dcel: Dcel, edge_handle: DirectedEdgeHandle) {
+    let old_u: u32 = dcel.edges.len().to_u32()
+    let he_cur: HalfEdgeEntry = dcel.he(edge_handle)
+    let raw_next: u32 = he_cur.next
+    let raw_prev: u32 = he_cur.prev
+    let mapped_next: u32 = if (raw_next >> 1u32) == old_u {
+        (edge_handle.idx & 0xffff_fffeu32) | (raw_next & 1u32)
+    } else {
+        raw_next
+    }
+    let mapped_prev: u32 = if (raw_prev >> 1u32) == old_u {
+        (edge_handle.idx & 0xffff_fffeu32) | (raw_prev & 1u32)
+    } else {
+        raw_prev
+    }
+    dcel.set_he_next(DirectedEdgeHandle.new(mapped_prev), edge_handle.idx)
+    dcel.set_he_prev(DirectedEdgeHandle.new(mapped_next), edge_handle.idx)
+    dcel.set_vertex_out(VertexHandle.new(he_cur.origin), edge_handle.idx)
+    dcel.set_face_edge(FaceHandle.new(he_cur.face), edge_handle.idx)
+}
+
+pub fn dcel_swap_remove_undirected_edge(mut dcel: Dcel, e: UndirectedEdgeHandle) {
+    swap_remove_edge_vec(mut dcel.edges, e.index())
+    if dcel.edges.len() > e.index() {
+        let dir: DirectedEdgeHandle = e.as_directed()
+        fix_handle_swap(mut dcel, dir.rev())
+        fix_handle_swap(mut dcel, dir)
+    }
+}
+
+pub fn dcel_swap_remove_face(mut dcel: Dcel, f: FaceHandle) {
+    swap_remove_face_vec(mut dcel.faces, f.index())
+    if dcel.faces.len() > f.index() {
+        let edges: [DirectedEdgeHandle; 3] = dcel.face_edges(f)
+        dcel.set_he_face(edges[0u64], f.idx)
+        dcel.set_he_face(edges[1u64], f.idx)
+        dcel.set_he_face(edges[2u64], f.idx)
+    }
+}
+
+/// Removes vertex `v` by swap-removing it with the last vertex and patching all half-edge origins.
+/// Returns `(removed_pos, swapped_in_old_handle)`.
+pub fn dcel_swap_remove_vertex(mut dcel: Dcel, v: VertexHandle) -> (Point2, Option<VertexHandle>) {
+    let removed: VertexEntry = swap_remove_vertex_vec(mut dcel.vertices, v.index())
+    let n: u64 = dcel.vertices.len()
+    if n != v.index() {
+        let swapped_old: VertexHandle = VertexHandle.new(n.to_u32())
+        let out_opt: Option<DirectedEdgeHandle> = dcel.vertex_out_edge(v)
+        if out_opt is .Some(start) {
+            let cur: DirectedEdgeHandle = start
+            while true {
+                dcel.set_he_origin(cur, v.idx)
+                cur = dcel.ccw(cur)
+                if cur == start {
+                    break
+                }
+            }
+        }
+        return (removed.pos, .Some(swapped_old))
+    }
+    (removed.pos, .None)
+}
+
+/// Disconnects a CCW strip of boundary edges to expose a convex-hull vertex for removal.
+pub fn dcel_disconnect_edge_strip(
+    mut dcel: Dcel,
+    edge_strip: Vec<DirectedEdgeHandle>,
+) -> IsolateVertexResult {
+    let edges_to_remove: Vec<UndirectedEdgeHandle> = Vec.with_capacity<UndirectedEdgeHandle>(edge_strip.len())
+    let faces_to_remove: Vec<FaceHandle> = Vec.with_capacity<FaceHandle>(edge_strip.len())
+    for i in 0u64..edge_strip.len() {
+        let edge: DirectedEdgeHandle = edge_strip[i]
+        edges_to_remove.push(dcel.prev(edge).as_undirected())
+        let f: FaceHandle = dcel.face_of(edge)
+        if f.is_inner() {
+            faces_to_remove.push(f)
+        }
+        let from_v: VertexHandle = dcel.from(edge)
+        let prev_e: DirectedEdgeHandle = dcel.prev(dcel.ccw(edge))
+        dcel.set_he_next(prev_e, edge.idx)
+        dcel.set_he_prev(edge, prev_e.idx)
+        dcel.set_he_face(edge, 0u32)
+        dcel.set_face_edge(OUTER_FACE, edge.idx)
+        dcel.set_vertex_out(from_v, edge.idx)
+    }
+    IsolateVertexResult {
+        new_edges: Vec.new<UndirectedEdgeHandle>(),
+        smallest_new_edge: UndirectedEdgeHandle.new(0u32),
+        edges_to_remove: edges_to_remove,
+        faces_to_remove: faces_to_remove,
+    }
+}
+
+/// Remeshes a hole bounded by `border_loop` with a triangle fan prior to legalization.
+pub fn dcel_isolate_vertex_and_fill_hole(
+    mut dcel: Dcel,
+    mut border_loop: Vec<DirectedEdgeHandle>,
+    v_remove: VertexHandle,
+) -> IsolateVertexResult {
+    let edges_to_remove: Vec<UndirectedEdgeHandle> = Vec.new<UndirectedEdgeHandle>()
+    let faces_to_remove: Vec<FaceHandle> = Vec.new<FaceHandle>()
+    let out_opt: Option<DirectedEdgeHandle> = dcel.vertex_out_edge(v_remove)
+    if out_opt is .Some(start) {
+        let cur: DirectedEdgeHandle = start
+        while true {
+            edges_to_remove.push(cur.as_undirected())
+            let f: FaceHandle = dcel.face_of(cur)
+            if f.is_inner() {
+                faces_to_remove.push(f)
+            }
+            cur = dcel.ccw(cur)
+            if cur == start {
+                break
+            }
+        }
+    }
+
+    let new_edges: Vec<UndirectedEdgeHandle> = Vec.new<UndirectedEdgeHandle>()
+    let smallest_new: UndirectedEdgeHandle = UndirectedEdgeHandle.new(dcel.edges.len().to_u32())
+
+    let inner_edge: DirectedEdgeHandle = border_loop.try_pop() ?? DirectedEdgeHandle.new(0u32)
+    let fan_origin: VertexHandle = dcel.from(inner_edge)
+    while border_loop.len() > 2u64 {
+        let outer_edge: DirectedEdgeHandle = border_loop.try_pop() ?? DirectedEdgeHandle.new(0u32)
+        let outer_from: VertexHandle = dcel.from(outer_edge)
+        let outer_to: VertexHandle = dcel.to(outer_edge)
+
+        let ne_u: u32 = dcel.edges.len().to_u32()
+        let new_eh: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(ne_u)
+        let nf: u32 = dcel.faces.len().to_u32()
+
+        dcel.edges.push(EdgeEntry {
+            h0: HalfEdgeEntry {
+                next: inner_edge.idx,
+                prev: outer_edge.idx,
+                face: nf,
+                origin: outer_to.idx,
+            },
+            h1: HalfEdgeEntry {
+                next: NO_HANDLE,
+                prev: NO_HANDLE,
+                face: NO_HANDLE,
+                origin: fan_origin.idx,
+            },
+            is_constraint: false,
+        })
+        dcel.faces.push(FaceEntry { adjacent_edge: new_eh.idx })
+        new_edges.push(UndirectedEdgeHandle.new(ne_u))
+
+        dcel.set_he_face(outer_edge, nf)
+        dcel.set_he_next(outer_edge, new_eh.idx)
+        dcel.set_he_prev(outer_edge, inner_edge.idx)
+
+        dcel.set_he_prev(inner_edge, new_eh.idx)
+        dcel.set_he_next(inner_edge, outer_edge.idx)
+        dcel.set_he_face(inner_edge, nf)
+        dcel.set_vertex_out(outer_from, outer_edge.idx)
+
+        inner_edge = new_eh.rev()
+    }
+
+    let ie_next: DirectedEdgeHandle = border_loop.try_pop() ?? DirectedEdgeHandle.new(0u32)
+    let ie_prev: DirectedEdgeHandle = border_loop.try_pop() ?? DirectedEdgeHandle.new(0u32)
+    let nf: u32 = dcel.faces.len().to_u32()
+    dcel.faces.push(FaceEntry { adjacent_edge: inner_edge.idx })
+
+    dcel.set_he_face(inner_edge, nf)
+    dcel.set_he_face(ie_prev, nf)
+    dcel.set_he_face(ie_next, nf)
+
+    dcel.set_he_prev(inner_edge, ie_prev.idx)
+    dcel.set_he_next(ie_prev, inner_edge.idx)
+    dcel.set_he_next(inner_edge, ie_next.idx)
+    dcel.set_he_prev(ie_next, inner_edge.idx)
+    dcel.set_he_prev(ie_prev, ie_next.idx)
+    dcel.set_he_next(ie_next, ie_prev.idx)
+
+    dcel.set_vertex_out(dcel.from(ie_prev), ie_prev.idx)
+    dcel.set_vertex_out(dcel.from(ie_next), ie_next.idx)
+    dcel.set_vertex_out(fan_origin, inner_edge.idx)
+
+    IsolateVertexResult {
+        new_edges: new_edges,
+        smallest_new_edge: smallest_new,
+        edges_to_remove: edges_to_remove,
+        faces_to_remove: faces_to_remove,
+    }
+}
+
+/// Removes obsolete edges and faces in reverse sorted index order to keep swap-remove indices valid.
+pub fn dcel_cleanup_isolated_vertex(mut dcel: Dcel, mut iso: IsolateVertexResult) {
+    iso.edges_to_remove.sort()
+    let ei: u64 = iso.edges_to_remove.len()
+    while ei > 0u64 {
+        ei = ei - 1u64
+        dcel_swap_remove_undirected_edge(mut dcel, iso.edges_to_remove[ei])
+    }
+    iso.faces_to_remove.sort()
+    let fi: u64 = iso.faces_to_remove.len()
+    while fi > 0u64 {
+        fi = fi - 1u64
+        dcel_swap_remove_face(mut dcel, iso.faces_to_remove[fi])
+    }
+}
+
+/// Removes a vertex when `dcel.num_all_faces() <= 1` (0, 1, 2, or collinear vertices).
+pub fn dcel_remove_when_degenerate(mut dcel: Dcel, v: VertexHandle) -> (Point2, Option<VertexHandle>) {
+    let nv: u64 = dcel.num_vertices()
+    if nv == 1u64 {
+        let rem: VertexEntry = dcel.vertices.try_pop() ?? VertexEntry { pos: Point2.origin(), out_edge: NO_HANDLE }
+        return (rem.pos, .None)
+    }
+    if nv == 2u64 {
+        let swapped: Option<VertexHandle> = if v.idx == 1u32 { .None } else { .Some(VertexHandle.new(1u32)) }
+        let rem: VertexEntry = swap_remove_vertex_vec(mut dcel.vertices, v.index())
+        dcel.set_face_edge(OUTER_FACE, NO_HANDLE)
+        dcel.set_vertex_out(VertexHandle.new(0u32), NO_HANDLE)
+        dcel.edges.clear()
+        return (rem.pos, swapped)
+    }
+    // Collinear >= 3 vertices: vertex has either 1 out_edge (endpoint) or 2 out_edges (interior).
+    let start: DirectedEdgeHandle = DirectedEdgeHandle.new(dcel.vertices[v.index()].out_edge)
+    let second: DirectedEdgeHandle = dcel.ccw(start)
+    if second == start {
+        // Endpoint of collinear chain
+        let v_upd: VertexHandle = dcel.to(start)
+        let o_next: DirectedEdgeHandle = dcel.next(start)
+        dcel.set_he_prev(o_next, o_next.rev().idx)
+        dcel.set_he_next(o_next.rev(), o_next.idx)
+        dcel.set_vertex_out(v_upd, o_next.idx)
+        dcel.set_face_edge(OUTER_FACE, o_next.idx)
+        dcel_swap_remove_undirected_edge(mut dcel, start.as_undirected())
+        return dcel_swap_remove_vertex(mut dcel, v)
+    }
+    // Interior of collinear chain: v1 --t1--> v --e2--> v2 becomes v1 --t1--> v2
+    let e1: DirectedEdgeHandle = start
+    let e2: DirectedEdgeHandle = second
+    let t1: DirectedEdgeHandle = e1.rev()
+    let e2_next: DirectedEdgeHandle = dcel.next(e2)
+    let e2_to: VertexHandle = dcel.to(e2)
+    let t2_prev: DirectedEdgeHandle = dcel.prev(e2.rev())
+
+    if e2_next == e2.rev() {
+        dcel.set_he_next(t1, t1.rev().idx)
+        dcel.set_he_prev(t1.rev(), t1.idx)
+    } else {
+        dcel.set_he_prev(e2_next, t1.idx)
+        dcel.set_he_next(t1, e2_next.idx)
+        dcel.set_he_next(t2_prev, t1.rev().idx)
+        dcel.set_he_prev(t1.rev(), t2_prev.idx)
+    }
+    dcel.set_vertex_out(e2_to, t1.rev().idx)
+    dcel.set_he_origin(t1.rev(), e2_to.idx)
+    dcel.set_face_edge(OUTER_FACE, t1.idx)
+
+    let res: (Point2, Option<VertexHandle>) = dcel_swap_remove_vertex(mut dcel, v)
+    dcel_swap_remove_undirected_edge(mut dcel, e2.as_undirected())
+    res
+}

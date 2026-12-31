@@ -1,0 +1,202 @@
+/// Unit tests for Shewchuk exact predicates (`orient2d`, `incircle`), validation, and geometry math.
+namespace spade
+
+test "validate_coordinate and mitigate_underflow" {
+    let r_nan: Result<(), InsertionError> = try validate_coordinate(std.f64.NAN)
+    assert r_nan == .Err(InsertionError.Nan)
+    let r_inf: Result<(), InsertionError> = try validate_coordinate(std.f64.INFINITY)
+    assert r_inf == .Err(InsertionError.TooLarge)
+    let r_ninf: Result<(), InsertionError> = try validate_coordinate(std.f64.NEG_INFINITY)
+    assert r_ninf == .Err(InsertionError.TooLarge)
+    let r_big: Result<(), InsertionError> = try validate_coordinate(MAX_ALLOWED_VALUE * 2.0)
+    assert r_big == .Err(InsertionError.TooLarge)
+    let r_small: Result<(), InsertionError> = try validate_coordinate(MIN_ALLOWED_VALUE * 0.5)
+    assert r_small == .Err(InsertionError.TooSmall)
+
+    validate_coordinate(0.0)?
+    validate_coordinate(MIN_ALLOWED_VALUE)?
+    validate_coordinate(MAX_ALLOWED_VALUE)?
+    validate_coordinate(-MIN_ALLOWED_VALUE)?
+    validate_coordinate(-MAX_ALLOWED_VALUE)?
+
+    // Check exact powers 2^-142 and 2^201
+    let exp_min: f64 = 1.0
+    for _ in 0u64..142u64 { exp_min = exp_min * 0.5 }
+    assert MIN_ALLOWED_VALUE == exp_min
+    let exp_max: f64 = 1.0
+    for _ in 0u64..201u64 { exp_max = exp_max * 2.0 }
+    assert MAX_ALLOWED_VALUE == exp_max
+
+    // Underflow mitigation
+    let tiny: Point2 = Point2.new(1.0e-44, -1.0e-100)
+    let fixed: Point2 = mitigate_underflow(tiny)
+    assert fixed == Point2.new(0.0, 0.0)
+    validate_point(fixed)?
+    assert mitigate_underflow_coord(42.0) == 42.0
+}
+
+test "orient2d exact on collinear and nearly-collinear inputs" {
+    let a: Point2 = Point2.new(0.0, 0.0)
+    let b: Point2 = Point2.new(1.0, 1.0)
+    assert orient2d(a, b, Point2.new(0.0, 1.0)) > 0.0
+    assert orient2d(a, b, Point2.new(1.0, 0.0)) < 0.0
+    assert orient2d(a, b, Point2.new(0.5, 0.5)) == 0.0
+
+    // Exact collinear integer line
+    assert orient2d(Point2.new(1.0, 3.0), Point2.new(2.0, 5.0), Point2.new(3.0, 7.0)) == 0.0
+
+    // Shewchuk classic near-collinear test (1-ULP perturbation at huge offset 2^24 and 1e12)
+    let base: f64 = 16777216.0
+    let p0: Point2 = Point2.new(base, base)
+    let p1: Point2 = Point2.new(base + 1.0, base + 1.0)
+    let p2_col: Point2 = Point2.new(base + 3.0, base + 3.0)
+    let up_b3: f64 = std.f64.from_bits((base + 3.0).to_bits() + 1u64)
+    let p2_left: Point2 = Point2.new(base + 3.0, up_b3)
+    let p2_right: Point2 = Point2.new(up_b3, base + 3.0)
+    assert orient2d(p0, p1, p2_col) == 0.0
+    assert orient2d(p0, p1, p2_left) > 0.0
+    assert orient2d(p0, p1, p2_right) < 0.0
+
+    // Shewchuk Stage D torture test where naive f64 determinant gets the WRONG sign:
+    // Line through (0.5, 0.5) and (12.0, 12.0) vs (24.0, next_up(24.0))
+    let q_a: Point2 = Point2.new(0.5, 0.5)
+    let q_b: Point2 = Point2.new(12.0, 12.0)
+    let q_c_up: Point2 = Point2.new(24.0, std.f64.from_bits((24.0f64).to_bits() + 1u64))
+    let q_c_dn: Point2 = Point2.new(24.0, std.f64.from_bits((24.0f64).to_bits() - 1u64))
+    assert orient2d(q_a, q_b, Point2.new(24.0, 24.0)) == 0.0
+    assert orient2d(q_a, q_b, q_c_up) > 0.0
+    assert orient2d(q_a, q_b, q_c_dn) < 0.0
+
+    // Naive f64 loses +1.0 completely: (2^27 + 1)^2 - 2^27*(2^27 + 2) == +1.0 exactly
+    let big: f64 = 134217728.0
+    let sa: Point2 = Point2.new(0.0, 0.0)
+    let sb: Point2 = Point2.new(big + 1.0, big)
+    let sc: Point2 = Point2.new(big + 2.0, big + 1.0)
+    let naive_det: f64 = (sb.x - sa.x) * (sc.y - sa.y) - (sb.y - sa.y) * (sc.x - sa.x)
+    assert naive_det == 0.0
+    assert orient2d(sb, sc, sa) == 1.0
+    assert orient2d(sc, sb, sa) == -1.0
+
+    // Trigger Stage D with non-power-of-two coordinates where two_diff tails are non-zero:
+    let u0: Point2 = Point2.new(0.1, 0.1)
+    let u1: Point2 = Point2.new(0.2, 0.2)
+    let u2: Point2 = Point2.new(0.3, 0.3)
+    assert orient2d(u0, u1, u2) == 0.0
+    let u2_up: Point2 = Point2.new(0.3, std.f64.from_bits((0.3f64).to_bits() + 1u64))
+    let u2_dn: Point2 = Point2.new(0.3, std.f64.from_bits((0.3f64).to_bits() - 1u64))
+    assert orient2d(u0, u1, u2_up) > 0.0
+    assert orient2d(u0, u1, u2_dn) < 0.0
+
+    // Antisymmetry and cyclic permutation
+    let q0: Point2 = Point2.new(1.3, -2.7)
+    let q1: Point2 = Point2.new(4.9, 5.1)
+    let q2: Point2 = Point2.new(-0.8, 3.4)
+    let d012: f64 = orient2d(q0, q1, q2)
+    let d120: f64 = orient2d(q1, q2, q0)
+    let d021: f64 = orient2d(q0, q2, q1)
+    assert d012 > 0.0
+    assert d120 > 0.0
+    assert d021 < 0.0
+}
+
+test "incircle exact on cocircular and 1-ULP perturbed points" {
+    // Unit square corners are cocircular
+    let s0: Point2 = Point2.new(0.0, 0.0)
+    let s1: Point2 = Point2.new(1.0, 0.0)
+    let s2: Point2 = Point2.new(1.0, 1.0)
+    let s3: Point2 = Point2.new(0.0, 1.0)
+    assert incircle(s0, s1, s2, s3) == 0.0
+    assert !contained_in_circumference(s0, s1, s2, s3)
+    assert contained_in_circumference(s0, s1, s2, Point2.new(0.5, 0.5))
+    assert !contained_in_circumference(s0, s1, s2, Point2.new(2.0, 2.0))
+
+    // Exact Pythagorean circle r = 5: (3,4), (-3,4), (-4,-3), (4,-3) -> CCW order: (-4,-3), (4,-3), (3,4), (-3,4)
+    let c0: Point2 = Point2.new(-4.0, -3.0)
+    let c1: Point2 = Point2.new(4.0, -3.0)
+    let c2: Point2 = Point2.new(3.0, 4.0)
+    let c3: Point2 = Point2.new(-3.0, 4.0)
+    assert orient2d(c0, c1, c2) > 0.0
+    assert incircle(c0, c1, c2, c3) == 0.0
+    let c3_in: Point2 = Point2.new(-3.0, std.f64.from_bits((4.0f64).to_bits() - 1u64))
+    let c3_out: Point2 = Point2.new(-3.0, std.f64.from_bits((4.0f64).to_bits() + 1u64))
+    assert incircle(c0, c1, c2, c3_in) > 0.0
+    assert incircle(c0, c1, c2, c3_out) < 0.0
+
+    // Large translated square with non-exact binary coordinates (forces Stage D exact expansion!)
+    let ox: f64 = 1000000.3
+    let oy: f64 = 2000000.7
+    let t0: Point2 = Point2.new(ox, oy)
+    let t1: Point2 = Point2.new(ox + 1.0, oy)
+    let t2: Point2 = Point2.new(ox + 1.0, oy + 1.0)
+    let t3: Point2 = Point2.new(ox, oy + 1.0)
+    assert incircle(t0, t1, t2, t3) == 0.0
+    let t3_in: Point2 = Point2.new(ox, std.f64.from_bits((oy + 1.0).to_bits() - 1u64))
+    let t3_out: Point2 = Point2.new(ox, std.f64.from_bits((oy + 1.0).to_bits() + 1u64))
+    assert incircle(t0, t1, t2, t3_in) > 0.0
+    assert incircle(t0, t1, t2, t3_out) < 0.0
+
+    // Extreme aspect-ratio rectangle with non-zero two_diff tails forces Stage D incircle_exact!
+    // Every axis-aligned rectangle is mathematically cocircular even across 16 orders of magnitude.
+    let rx0: f64 = 1.0e-7
+    let rx1: f64 = 1.0e9 + 0.3
+    let ry0: f64 = 3.0e-7
+    let ry1: f64 = 1.0e9 + 0.7
+    let r0: Point2 = Point2.new(rx0, ry0)
+    let r1: Point2 = Point2.new(rx1, ry0)
+    let r2: Point2 = Point2.new(rx1, ry1)
+    let r3: Point2 = Point2.new(rx0, ry1)
+    assert incircle(r0, r1, r2, r3) == 0.0
+    let r3_in: Point2 = Point2.new(rx0, std.f64.from_bits(ry1.to_bits() - 1u64))
+    let r3_out: Point2 = Point2.new(rx0, std.f64.from_bits(ry1.to_bits() + 1u64))
+    assert incircle(r0, r1, r2, r3_in) > 0.0
+    assert incircle(r0, r1, r2, r3_out) < 0.0
+
+    // Upstream test_contained_in_circumference
+    let offset: Point2 = Point2.new(0.5, 0.7)
+    let v1: Point2 = Point2.new((3.0f64).sin(), (3.0f64).cos()).mul(2.0).add(offset)
+    let v2: Point2 = Point2.new((2.0f64).sin(), (2.0f64).cos()).mul(2.0).add(offset)
+    let v3: Point2 = Point2.new((1.0f64).sin(), (1.0f64).cos()).mul(2.0).add(offset)
+    assert side_query(v1, v2, v3).is_on_left_side()
+    assert contained_in_circumference(v1, v2, v3, offset)
+    assert contained_in_circumference(v1, v2, v3, v1.sub(offset).mul(0.9).add(offset))
+    assert !contained_in_circumference(v1, v2, v3, v1.sub(offset).mul(1.1).add(offset))
+    assert contained_in_circumference(
+        Point2.new(0.0, 0.0),
+        Point2.new(0.0, -1.0),
+        Point2.new(1.0, 0.0),
+        Point2.new(0.0, -0.5),
+    )
+}
+
+test "projection, edge distance, and segment intersection" {
+    let from: Point2 = Point2.new(1.0, 1.0)
+    let to: Point2 = Point2.new(4.0, 5.0)
+    let normal: Point2 = Point2.new(4.0, -3.0)
+
+    let p0: PointProjection = project_point(from, to, from)
+    assert p0.is_on_edge() && !p0.is_before_edge() && !p0.is_behind_edge()
+    assert p0.relative_position() == 0.0
+    assert p0.reversed().relative_position() == 1.0
+
+    let mid: Point2 = Point2.new(2.5 + normal.x, 3.0 + normal.y)
+    let pm: PointProjection = project_point(from, to, mid)
+    assert pm.is_on_edge() && pm.relative_position() == 0.5
+
+    let behind: PointProjection = project_point(from, to, Point2.new(0.0, 0.0))
+    assert behind.is_before_edge() && behind.reversed().is_behind_edge()
+
+    let e0: Point2 = Point2.new(0.0, 0.0)
+    let e1: Point2 = Point2.new(1.0, 1.0)
+    assert (distance_2_edge(e0, e1, Point2.new(1.0, 0.0)) - 0.5).abs() < 1e-12
+    assert (distance_2_edge(e0, e1, Point2.new(-1.0, -1.0)) - 2.0).abs() < 1e-12
+
+    let f0: Point2 = Point2.new(0.0, 0.0)
+    let t0: Point2 = Point2.new(5.0, 5.0)
+    let f1: Point2 = Point2.new(-1.5, 1.0)
+    let t1: Point2 = Point2.new(1.0, -1.5)
+    let f2: Point2 = Point2.new(0.5, 4.0)
+    let t2: Point2 = Point2.new(0.5, -4.0)
+    assert !intersects_edge_non_collinear(f0, t0, f1, t1)
+    assert intersects_edge_non_collinear(f0, t0, f2, t2)
+    assert intersects_edge_non_collinear(f1, t1, f2, t2)
+}

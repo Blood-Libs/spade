@@ -1,0 +1,259 @@
+/// Unit tests for CDT constraints, Voronoi dual geometry, and barycentric + Sibson interpolation.
+namespace spade
+
+test "cdt constraint insertion, conflict check, splitting, and removal" {
+    let cdt: ConstrainedDelaunayTriangulation = ConstrainedDelaunayTriangulation.new()
+    let v0: VertexHandle = cdt.insert(Point2.new(0.0, 0.0))?
+    let v1: VertexHandle = cdt.insert(Point2.new(2.0, 2.0))?
+    let v2: VertexHandle = cdt.insert(Point2.new(1.0, 0.5))?
+    let v3: VertexHandle = cdt.insert(Point2.new(0.5, 1.0))?
+
+    // Initially v2-v3 diagonal exists; v0-v1 does not
+    assert cdt.get_edge_from_neighbors(v0, v1) == .None
+    assert cdt.get_edge_from_neighbors(v2, v3) is .Some(_)
+    assert !cdt.add_constraint(v0, v0)?
+
+    // Add crossing constraint v1 -> v0 (flips v2-v3)
+    assert cdt.add_constraint(v1, v0)?
+    assert !cdt.add_constraint(v0, v1)?
+    assert cdt.num_constraints() == 1u64
+    assert cdt.exists_constraint(v0, v1)
+    assert cdt.exists_constraint(v1, v0)
+    assert cdt.get_edge_from_neighbors(v2, v3) == .None
+    assert cdt.verify_invariants()
+
+    // Crossing constraint v2 -> v3 is detected and rejected cleanly without mutation
+    assert !cdt.can_add_constraint(v2, v3)
+    assert cdt.intersects_constraint(Point2.new(1.0, 0.5), Point2.new(0.5, 1.0))
+    assert cdt.try_add_constraint(v2, v3).is_empty()
+    let err_res: Result<bool, CdtError> = try cdt.add_constraint(v2, v3)
+    assert err_res == .Err(CdtError.IntersectsConstraint)
+    assert cdt.num_constraints() == 1u64
+    assert cdt.verify_invariants()
+
+    // Insert a vertex directly on constraint v0 -> v1 splits it into 2 constraints
+    let v_mid: VertexHandle = cdt.insert(Point2.new(1.0, 1.0))?
+    assert cdt.num_constraints() == 2u64
+    assert cdt.exists_constraint(v0, v_mid)
+    assert cdt.exists_constraint(v_mid, v1)
+    assert cdt.verify_invariants()
+
+    // Remove constraint edge and remove vertex with incident constraints
+    assert cdt.remove_constraint(v0, v_mid)
+    assert cdt.num_constraints() == 1u64
+    assert cdt.verify_invariants()
+    let _ = cdt.remove(v_mid)
+    assert cdt.num_constraints() == 0u64
+    assert cdt.verify_invariants()
+}
+
+test "cdt add_constraint_and_split and closed polygon add_constraint_edges" {
+    let cdt: ConstrainedDelaunayTriangulation = ConstrainedDelaunayTriangulation.new()
+    let v0: VertexHandle = cdt.insert(Point2.new(-1.0, 0.0))?
+    let v1: VertexHandle = cdt.insert(Point2.new(1.0, 0.0))?
+    let v2: VertexHandle = cdt.insert(Point2.new(0.0, 1.0))?
+    let v3: VertexHandle = cdt.insert(Point2.new(0.0, -1.0))?
+    let _ = cdt.add_constraint(v2, v3)?
+
+    let split_edges: Vec<DirectedEdgeHandle> = cdt.add_constraint_and_split(v0, v1)
+    assert cdt.num_vertices() == 5u64
+    assert cdt.num_constraints() == 4u64
+    assert split_edges.len() == 2u64
+    let v4: VertexHandle = VertexHandle.new(4u32)
+    assert cdt.vertex_pos(v4).distance_2(Point2.new(0.0, 0.0)) < 1e-24
+    assert cdt.exists_constraint(v0, v4)
+    assert cdt.exists_constraint(v4, v1)
+    assert cdt.exists_constraint(v2, v4)
+    assert cdt.exists_constraint(v4, v3)
+    assert cdt.verify_invariants()
+
+    // Closed 24-gon circle with interior points
+    let poly: ConstrainedDelaunayTriangulation = ConstrainedDelaunayTriangulation.new()
+    let _ = poly.insert(Point2.new(0.0, 0.0))?
+    let _ = poly.insert(Point2.new(0.3, 0.2))?
+    let _ = poly.insert(Point2.new(-0.3, -0.1))?
+    let ring: Vec<Point2> = Vec.with_capacity<Point2>(24u64)
+    for i in 0u64..24u64 {
+        let ang: f64 = std.f64.TAU * (i.to_f64() / 24.0)
+        ring.push(Point2.new(ang.cos(), ang.sin()))
+    }
+    poly.add_constraint_edges(ring.view_of(), true)?
+    assert poly.num_constraints() == 24u64
+    assert poly.verify_invariants()
+
+    // bulk_load_cdt + CDT barycentric interpolation
+    let cdt_bulk: ConstrainedDelaunayTriangulation = ConstrainedDelaunayTriangulation.bulk_load_cdt(
+        [
+            Point2.new(0.0, 0.0),
+            Point2.new(2.0, 0.0),
+            Point2.new(2.0, 2.0),
+            Point2.new(0.0, 2.0),
+            Point2.new(1.0, 0.4),
+            Point2.new(1.0, 1.6),
+        ],
+        [[0u64, 2u64]],
+    )?
+    assert cdt_bulk.num_constraints() == 1u64
+    assert cdt_bulk.exists_constraint(VertexHandle.new(0u32), VertexHandle.new(2u32))
+    assert cdt_bulk.verify_invariants()
+    let bval: f64 = cdt_bulk.barycentric_interpolation(
+        Point2.new(1.2, 0.8),
+        { vh =>
+            let p: Point2 = cdt_bulk.vertex_pos(vh)
+            3.0 * p.x - 2.0 * p.y + 1.0
+        },
+    ) ?? -999.0
+    assert (bval - (3.0 * 1.2 - 2.0 * 0.8 + 1.0)).abs() < 1e-12
+}
+
+test "voronoi dual circumcenter equidistance, cell area, and box clipping" {
+    // 5x5 integer grid (interior 3x3 cells each have exact Voronoi area 1.0!)
+    let pts: Vec<Point2> = Vec.new<Point2>()
+    for y in 0u64..5u64 {
+        for x in 0u64..5u64 {
+            pts.push(Point2.new(x.to_f64(), y.to_f64()))
+        }
+    }
+    let dt: DelaunayTriangulation = DelaunayTriangulation.bulk_load(pts.view_of())?
+    assert dt.verify_invariants()
+
+    // Circumcenter equidistance check on every inner face
+    let faces: Vec<FaceHandle> = dt.inner_faces()
+    for i in 0u64..faces.len() {
+        let f: FaceHandle = faces[i]
+        let (ctr, r2): (Point2, f64) = dt.face_circumcircle(f)
+        let fp: [Point2; 3] = dt.face_positions(f)
+        assert (fp[0u64].distance_2(ctr) - r2).abs() < 1e-12
+        assert (fp[1u64].distance_2(ctr) - r2).abs() < 1e-12
+        assert (fp[2u64].distance_2(ctr) - r2).abs() < 1e-12
+    }
+
+    let vedges: Vec<VoronoiEdge> = dt.voronoi_edges()
+    assert vedges.len() == dt.num_undirected_edges()
+
+    // Center vertex (2, 2) has bounded Voronoi cell of exact area 1.0
+    let center_v: VertexHandle = dt.locate_vertex(Point2.new(2.0, 2.0)) ?? VertexHandle.new(0u32)
+    let center_cell: VoronoiCell = dt.voronoi_cell(center_v)
+    assert center_cell.is_bounded
+    let area: f64 = dt.voronoi_cell_area(center_v) ?? -1.0
+    assert (area - 1.0).abs() < 1e-12
+
+    // Corner vertex (0, 0) has unbounded Voronoi cell
+    let corner_v: VertexHandle = dt.locate_vertex(Point2.new(0.0, 0.0)) ?? VertexHandle.new(0u32)
+    let corner_cell: VoronoiCell = dt.voronoi_cell(corner_v)
+    assert !corner_cell.is_bounded
+    assert dt.voronoi_cell_area(corner_v) == .None
+
+    // Clipped corner cell inside [-0.5, 4.5] x [-0.5, 4.5] has exact area 1.0
+    let clipped: Vec<Point2> = dt.voronoi_cell_clipped(corner_v, -0.5, -0.5, 4.5, 4.5)
+    assert clipped.len() >= 3u64
+    let csum: f64 = 0.0
+    for i in 0u64..clipped.len() {
+        let a: Point2 = clipped[i]
+        let b: Point2 = clipped[if i + 1u64 == clipped.len() { 0u64 } else { i + 1u64 }]
+        csum = csum + (a.x * b.y - a.y * b.x)
+    }
+    assert (csum.abs() * 0.5 - 1.0).abs() < 1e-9
+
+    let vfaces: Vec<VoronoiCell> = dt.voronoi_faces()
+    assert vfaces.len() == dt.num_vertices()
+}
+
+test "barycentric and Sibson natural-neighbor interpolation" {
+    let dt: DelaunayTriangulation = DelaunayTriangulation.bulk_load([
+        Point2.new(-1.0, -1.0),
+        Point2.new(1.0, -1.0),
+        Point2.new(1.0, 1.0),
+        Point2.new(-1.0, 1.0),
+    ])?
+
+    // Linear function f(x, y) = 2.5*x - 1.7*y + 3.0 must be reproduced EXACTLY by both barycentric and Sibson!
+    let nv: u64 = dt.num_vertices()
+    let vals: Vec<f64> = Vec.with_capacity<f64>(nv)
+    for i in 0u64..nv {
+        let p: Point2 = dt.vertex_pos(VertexHandle.new(i.to_u32()))
+        vals.push(2.5 * p.x - 1.7 * p.y + 3.0)
+    }
+
+    let probes: [Point2; 5] = [
+        Point2.new(0.0, 0.0),
+        Point2.new(0.3, -0.4),
+        Point2.new(-0.7, 0.6),
+        Point2.new(1.0, 0.2),
+        Point2.new(-1.0, -1.0),
+    ]
+    for pi in 0u64..5u64 {
+        let q: Point2 = probes[pi]
+        let want: f64 = 2.5 * q.x - 1.7 * q.y + 3.0
+        let got_b: f64 = dt.barycentric_interpolate(q, vals.view_of()) ?? -999.0
+        let got_n: f64 = dt.natural_neighbor_interpolate(q, vals.view_of()) ?? -999.0
+        assert (got_b - want).abs() < 1e-12
+        assert (got_n - want).abs() < 1e-12
+    }
+
+    // Outside convex hull returns .None
+    assert dt.barycentric_interpolate(Point2.new(2.0, 0.0), vals.view_of()) == .None
+    assert dt.natural_neighbor_interpolate(Point2.new(2.0, 0.0), vals.view_of()) == .None
+
+    // Unit square origin has 4 Sibson natural neighbors, each with weight 0.25!
+    let ws: Vec<NaturalNeighborWeight> = dt.natural_neighbor_weights(Point2.new(0.0, 0.0))
+    assert ws.len() == 4u64
+    for i in 0u64..4u64 {
+        assert (ws[i].weight - 0.25).abs() < 1e-12
+    }
+
+    // Upstream test_nan_issue: large UTM coordinates must NOT produce NaN
+    let utm: DelaunayTriangulation = DelaunayTriangulation.bulk_load([
+        Point2.new(2273118.4147972693, 6205168.575915335),
+        Point2.new(2273118.2119929367, 6205168.6854697745),
+        Point2.new(2273118.1835989403, 6205168.653506873),
+        Point2.new(2273118.2647345643, 6205169.082690307),
+        Point2.new(2273118.105938253, 6205168.163882839),
+        Point2.new(2273117.7264146665, 6205168.718028998),
+        Point2.new(2273118.0946678743, 6205169.148656867),
+        Point2.new(2273118.3779900977, 6205168.1644559605),
+        Point2.new(2273117.71105166, 6205168.459413756),
+        Point2.new(2273118.30732556, 6205169.130634655),
+    ])?
+    let res_utm: f64 = utm.natural_neighbor(Point2.new(2273118.2, 6205168.666666667), { _ => 1.0 }) ?? std.f64.NAN
+    assert !res_utm.is_nan()
+    assert (res_utm - 1.0).abs() < 1e-9
+
+    // Gradient estimation on planar height z = y
+    let gp: DelaunayTriangulation = DelaunayTriangulation.bulk_load([
+        Point2.new(0.0, 0.0),
+        Point2.new(1.0, 0.0),
+        Point2.new(1.0, 1.0),
+        Point2.new(0.0, 1.0),
+        Point2.new(0.5, 0.5),
+    ])?
+    let gvals: Vec<f64> = Vec.with_capacity<f64>(gp.num_vertices())
+    for i in 0u64..gp.num_vertices() {
+        gvals.push(gp.vertex_pos(VertexHandle.new(i.to_u32())).y)
+    }
+    let mid_v: VertexHandle = gp.locate_vertex(Point2.new(0.5, 0.5)) ?? VertexHandle.new(0u32)
+    let grad: [f64; 2] = gp.estimate_gradient(mid_v, gvals.view_of())
+    assert grad[0u64].abs() < 1e-12
+    assert (grad[1u64] - 1.0).abs() < 1e-12
+}
+
+test "line tracer intersections and cdt from_delaunay" {
+    let dt: DelaunayTriangulation = DelaunayTriangulation.bulk_load([
+        Point2.new(-2.0, -2.0),
+        Point2.new(2.0, 2.0),
+        Point2.new(1.0, -1.0),
+        Point2.new(-1.0, 1.0),
+    ])?
+    let tr: LineTracer = LineTracer.from_points(dt.dcel, Point2.new(-0.5, -0.5), Point2.new(0.5, 0.5))
+    let first: Option<LineIntersection> = tr.next(dt.dcel)
+    let second: Option<LineIntersection> = tr.next(dt.dcel)
+    assert first is .Some(LineIntersection.EdgeIntersection(_))
+    assert second == .None
+
+    let cdt: ConstrainedDelaunayTriangulation = ConstrainedDelaunayTriangulation.from_delaunay(move dt)
+    assert cdt.num_vertices() == 4u64
+    assert cdt.num_constraints() == 0u64
+    assert cdt.add_constraint_edge(Point2.new(-2.0, -2.0), Point2.new(2.0, 2.0))?
+    assert cdt.num_constraints() == 1u64
+    assert cdt.verify_invariants()
+}

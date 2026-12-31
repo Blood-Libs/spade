@@ -1,0 +1,427 @@
+/// Shared triangulation insertion, Lawson edge legalization, vertex removal, and Hilbert bulk sort.
+namespace spade
+
+/// Legalizes `edge` (and cascading flipped edges) using exact `incircle`, never flipping
+/// constraint edges. Uses a 64-entry stack buffer before falling back to heap on deep cascades.
+pub fn dcel_legalize_edge(mut dcel: Dcel, start_edge: DirectedEdgeHandle, fully_legalize: bool) -> bool {
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    stack[0u64] = start_edge.idx
+    let overflow: Vec<u32> = Vec.new<u32>()
+    let flipped_any: bool = false
+
+    while sp > 0u64 || !overflow.is_empty() {
+        let raw_e: u32 = if !overflow.is_empty() {
+            overflow.try_pop() ?? 0u32
+        } else {
+            sp = sp - 1u64
+            stack[sp]
+        }
+        let e: DirectedEdgeHandle = DirectedEdgeHandle.new(raw_e)
+        let u: UndirectedEdgeHandle = e.as_undirected()
+        if dcel.is_constraint(u) {
+            continue
+        }
+        let rev: DirectedEdgeHandle = e.rev()
+        if dcel.is_outer_edge(e) || dcel.is_outer_edge(rev) {
+            continue
+        }
+        let v2: Point2 = dcel.vertex_pos(dcel.from(dcel.prev(rev)))
+        let v3: Point2 = dcel.vertex_pos(dcel.from(dcel.prev(e)))
+        let v0: Point2 = dcel.vertex_pos(dcel.from(e))
+        let v1: Point2 = dcel.vertex_pos(dcel.to(e))
+
+        if contained_in_circumference(v2, v1, v0, v3) {
+            flipped_any = true
+            let n1: u32 = dcel.next(rev).idx
+            let n2: u32 = dcel.prev(rev).idx
+            if sp < 64u64 {
+                stack[sp] = n1
+                sp = sp + 1u64
+            } else {
+                overflow.push(n1)
+            }
+            if sp < 64u64 {
+                stack[sp] = n2
+                sp = sp + 1u64
+            } else {
+                overflow.push(n2)
+            }
+            if fully_legalize {
+                let n3: u32 = dcel.next(e).idx
+                let n4: u32 = dcel.prev(e).idx
+                if sp < 64u64 {
+                    stack[sp] = n3
+                    sp = sp + 1u64
+                } else {
+                    overflow.push(n3)
+                }
+                if sp < 64u64 {
+                    stack[sp] = n4
+                    sp = sp + 1u64
+                } else {
+                    overflow.push(n4)
+                }
+            }
+            dcel_flip_cw(mut dcel, u)
+        }
+    }
+    flipped_any
+}
+
+/// Legalizes all edges opposite to newly inserted vertex `v`.
+pub fn dcel_legalize_vertex(mut dcel: Dcel, v: VertexHandle) {
+    let out_opt: Option<DirectedEdgeHandle> = dcel.vertex_out_edge(v)
+    let .Some(start) = out_opt else { return }
+    let opp: [u32; 8] = [0u32; 8]
+    let cnt: u64 = 0u64
+    let extra: Vec<u32> = Vec.new<u32>()
+    let cur: DirectedEdgeHandle = start
+    while true {
+        if !dcel.is_outer_edge(cur) {
+            let nxt: u32 = dcel.next(cur).idx
+            if cnt < 8u64 {
+                opp[cnt] = nxt
+                cnt = cnt + 1u64
+            } else {
+                extra.push(nxt)
+            }
+        }
+        cur = dcel.ccw(cur)
+        if cur == start {
+            break
+        }
+    }
+    for i in 0u64..cnt {
+        let _ = dcel_legalize_edge(mut dcel, DirectedEdgeHandle.new(opp[i]), false)
+    }
+    for i in 0u64..extra.len() {
+        let _ = dcel_legalize_edge(mut dcel, DirectedEdgeHandle.new(extra[i]), false)
+    }
+}
+
+/// Legalizes a worklist of edges after vertex removal or CDT conflict resolution.
+/// Edges with `e.idx < min_flippable_idx` or marked as constraints are never flipped.
+pub fn dcel_legalize_edges_after_removal(
+    mut dcel: Dcel,
+    mut worklist: Vec<UndirectedEdgeHandle>,
+    min_flippable_idx: u32,
+) {
+    while !worklist.is_empty() {
+        let next_u: UndirectedEdgeHandle = worklist.try_pop() ?? UndirectedEdgeHandle.new(0u32)
+        if next_u.idx < min_flippable_idx || dcel.is_constraint(next_u) {
+            continue
+        }
+        let e: DirectedEdgeHandle = next_u.as_directed()
+        let rev: DirectedEdgeHandle = e.rev()
+        let from_p: Point2 = dcel.vertex_pos(dcel.from(e))
+        let to_p: Point2 = dcel.vertex_pos(dcel.to(e))
+        let left_opt: Option<Point2> = dcel.opposite_position(e)
+        let right_opt: Option<Point2> = dcel.opposite_position(rev)
+
+        let should_flip: bool = match left_opt {
+            .Some(lp) => match right_opt {
+                .Some(rp) => contained_in_circumference(from_p, to_p, lp, rp),
+                .None => is_ordered_ccw(lp, to_p, from_p),
+            },
+            .None => match right_opt {
+                .Some(rp) => is_ordered_ccw(rp, from_p, to_p),
+                .None => false,
+            },
+        }
+
+        if should_flip {
+            let e1: UndirectedEdgeHandle = dcel.next(e).as_undirected()
+            let e2: UndirectedEdgeHandle = dcel.prev(e).as_undirected()
+            let e3: UndirectedEdgeHandle = dcel.next(rev).as_undirected()
+            let e4: UndirectedEdgeHandle = dcel.prev(rev).as_undirected()
+            if !worklist.contains(e1) { worklist.push(e1) }
+            if !worklist.contains(e2) { worklist.push(e2) }
+            if !worklist.contains(e3) { worklist.push(e3) }
+            if !worklist.contains(e4) { worklist.push(e4) }
+            dcel_flip_cw(mut dcel, next_u)
+        }
+    }
+}
+
+/// Inserts `new_v` on an edge (either hull edge or interior edge) and returns the two split parts.
+pub fn dcel_insert_on_edge(
+    mut dcel: Dcel,
+    edge: DirectedEdgeHandle,
+    new_v: VertexHandle,
+) -> [DirectedEdgeHandle; 2] {
+    if dcel.is_outer_edge(edge) {
+        let parts: [DirectedEdgeHandle; 2] = dcel_split_half_edge(mut dcel, edge.rev(), new_v)
+        [parts[1u64].rev(), parts[0u64].rev()]
+    } else if dcel.is_outer_edge(edge.rev()) {
+        dcel_split_half_edge(mut dcel, edge, new_v)
+    } else {
+        dcel_split_edge(mut dcel, edge, new_v)
+    }
+}
+
+/// Connects `new_v` outside the convex hull starting from visible hull edge `hull_edge`.
+pub fn dcel_insert_outside_convex_hull(
+    mut dcel: Dcel,
+    hull_edge: DirectedEdgeHandle,
+    new_v: VertexHandle,
+) -> VertexHandle {
+    let pos: Point2 = dcel.vertex_pos(new_v)
+    let res: VertexHandle = dcel_create_new_face_adjacent_to_edge(mut dcel, hull_edge, new_v)
+    let ccw_start: DirectedEdgeHandle = dcel.prev(hull_edge).rev()
+    let cw_start: DirectedEdgeHandle = dcel.next(hull_edge).rev()
+
+    let _ = dcel_legalize_edge(mut dcel, hull_edge, false)
+
+    let cur_ccw: DirectedEdgeHandle = ccw_start
+    while true {
+        let prev_e: DirectedEdgeHandle = dcel.prev(cur_ccw)
+        cur_ccw = prev_e
+        if dcel.edge_side_query(prev_e, pos).is_on_left_side() {
+            let new_outer: DirectedEdgeHandle = dcel_create_single_face_between_edge_and_next(mut dcel, cur_ccw)
+            let _ = dcel_legalize_edge(mut dcel, cur_ccw, false)
+            cur_ccw = new_outer
+        } else {
+            break
+        }
+    }
+
+    let cur_cw: DirectedEdgeHandle = cw_start
+    while true {
+        let next_e: DirectedEdgeHandle = dcel.next(cur_cw)
+        if dcel.edge_side_query(next_e, pos).is_on_left_side() {
+            let new_outer: DirectedEdgeHandle = dcel_create_single_face_between_edge_and_next(mut dcel, cur_cw)
+            let _ = dcel_legalize_edge(mut dcel, next_e, false)
+            cur_cw = new_outer
+        } else {
+            break
+        }
+    }
+    res
+}
+
+/// Inserts validated point `pos` into `dcel` with `hint`, returning `(handle, delta_constraints)`.
+/// If `pos` splits an existing constraint edge, both resulting parts become constraint edges and
+/// `delta_constraints == 1u64`.
+pub fn dcel_insert_point(
+    mut dcel: Dcel,
+    pos: Point2,
+    hint: VertexHandle,
+) -> (VertexHandle, u64) {
+    let nv: u64 = dcel.num_vertices()
+    if nv == 0u64 {
+        return (dcel_append_vertex(mut dcel, pos), 0u64)
+    }
+    if nv == 1u64 {
+        let v0: VertexHandle = VertexHandle.new(0u32)
+        if dcel.vertex_pos(v0) == pos {
+            dcel.set_vertex_pos(v0, pos)
+            return (v0, 0u64)
+        }
+        let v1: VertexHandle = dcel_append_vertex(mut dcel, pos)
+        dcel_setup_initial_two_vertices(mut dcel, v0, v1)
+        return (v1, 0u64)
+    }
+
+    if dcel.all_vertices_on_line() {
+        let cp: CollinearPosition = locate_collinear(dcel, pos)
+        return match cp {
+            CollinearPosition.OnVertex(v) => {
+                dcel.set_vertex_pos(v, pos)
+                (v, 0u64)
+            }
+            CollinearPosition.OnEdge(e) => {
+                let was_c: bool = dcel.is_constraint(e.as_undirected())
+                let new_v: VertexHandle = dcel_append_vertex(mut dcel, pos)
+                let parts: [DirectedEdgeHandle; 2] = dcel_split_edge_collinear(mut dcel, e, new_v)
+                if was_c {
+                    dcel.set_constraint(parts[0u64].as_undirected(), true)
+                    dcel.set_constraint(parts[1u64].as_undirected(), true)
+                    (new_v, 1u64)
+                } else {
+                    (new_v, 0u64)
+                }
+            }
+            CollinearPosition.NotOnLine(e) => {
+                let new_v: VertexHandle = dcel_append_vertex(mut dcel, pos)
+                (dcel_insert_outside_convex_hull(mut dcel, e, new_v), 0u64)
+            }
+            CollinearPosition.ExtendingLine(end_v) => {
+                let new_v: VertexHandle = dcel_append_vertex(mut dcel, pos)
+                (dcel_extend_line(mut dcel, end_v, new_v), 0u64)
+            }
+        }
+    }
+
+    match locate_with_hint_core(dcel, pos, hint) {
+        PositionInTriangulation.OnVertex(v) => {
+            dcel.set_vertex_pos(v, pos)
+            (v, 0u64)
+        }
+        PositionInTriangulation.OnFace(f) => {
+            let new_v: VertexHandle = dcel_append_vertex(mut dcel, pos)
+            let _ = dcel_insert_into_triangle(mut dcel, new_v, f)
+            dcel_legalize_vertex(mut dcel, new_v)
+            (new_v, 0u64)
+        }
+        PositionInTriangulation.OnEdge(e) => {
+            let was_c: bool = dcel.is_constraint(e.as_undirected())
+            let new_v: VertexHandle = dcel_append_vertex(mut dcel, pos)
+            let parts: [DirectedEdgeHandle; 2] = dcel_insert_on_edge(mut dcel, e, new_v)
+            let delta_c: u64 = if was_c {
+                dcel.set_constraint(parts[0u64].as_undirected(), true)
+                dcel.set_constraint(parts[1u64].as_undirected(), true)
+                1u64
+            } else {
+                0u64
+            }
+            dcel_legalize_vertex(mut dcel, new_v)
+            (new_v, delta_c)
+        }
+        PositionInTriangulation.OutsideOfConvexHull(e) => {
+            let new_v: VertexHandle = dcel_append_vertex(mut dcel, pos)
+            (dcel_insert_outside_convex_hull(mut dcel, e, new_v), 0u64)
+        }
+        PositionInTriangulation.NoTriangulation => (VertexHandle.new(0u32), 0u64),
+    }
+}
+
+/// Removes a vertex from a non-degenerate or degenerate triangulation and restores Delaunay property.
+pub fn dcel_remove_vertex(mut dcel: Dcel, v: VertexHandle) -> (Point2, Option<VertexHandle>) {
+    if dcel.num_all_faces() <= 1u64 {
+        return dcel_remove_when_degenerate(mut dcel, v)
+    }
+
+    let border_loop: Vec<DirectedEdgeHandle> = Vec.with_capacity<DirectedEdgeHandle>(10u64)
+    let hull_out: Option<DirectedEdgeHandle> = .None
+    let start: DirectedEdgeHandle = DirectedEdgeHandle.new(dcel.vertices[v.index()].out_edge)
+    // Traverse outgoing edges in clockwise order (matches Spade `out_edges().rev()`).
+    let cur: DirectedEdgeHandle = dcel.cw(start)
+    while true {
+        if dcel.is_outer_edge(cur) {
+            hull_out = .Some(cur)
+            break
+        }
+        border_loop.push(dcel.next(cur))
+        if cur == start {
+            break
+        }
+        cur = dcel.cw(cur)
+    }
+
+    if hull_out is .Some(ch_out) {
+        let edges_to_validate: Vec<UndirectedEdgeHandle> = Vec.with_capacity<UndirectedEdgeHandle>(10u64)
+        let convex_edges: Vec<DirectedEdgeHandle> = Vec.with_capacity<DirectedEdgeHandle>(10u64)
+        let loop_end: DirectedEdgeHandle = ch_out
+        let loop_end_next: DirectedEdgeHandle = dcel.next(loop_end)
+        let cur_e: DirectedEdgeHandle = dcel.ccw(loop_end)
+        while true {
+            let edge_next: DirectedEdgeHandle = dcel.next(cur_e)
+            cur_e = dcel.ccw(cur_e)
+            convex_edges.push(edge_next)
+            while convex_edges.len() >= 2u64 {
+                let n: u64 = convex_edges.len()
+                let e1: DirectedEdgeHandle = convex_edges[n - 2u64]
+                let e2: DirectedEdgeHandle = convex_edges[n - 1u64]
+                let target_pos: Point2 = dcel.vertex_pos(dcel.to(e2))
+                if dcel.edge_side_query(e1, target_pos).is_on_left_side() {
+                    let flip_e: DirectedEdgeHandle = dcel.prev(e2).rev()
+                    dcel_flip_cw(mut dcel, flip_e.as_undirected())
+                    let _ = convex_edges.try_pop()
+                    let _ = convex_edges.try_pop()
+                    convex_edges.push(flip_e)
+                    edges_to_validate.push(flip_e.as_undirected())
+                } else {
+                    break
+                }
+            }
+            if cur_e == loop_end {
+                break
+            }
+        }
+        convex_edges.push(loop_end_next)
+        let iso: IsolateVertexResult = dcel_disconnect_edge_strip(mut dcel, convex_edges)
+        dcel_legalize_edges_after_removal(mut dcel, mut edges_to_validate, 0u32)
+        dcel_cleanup_isolated_vertex(mut dcel, mut iso)
+        return dcel_swap_remove_vertex(mut dcel, v)
+    }
+
+    let iso: IsolateVertexResult = dcel_isolate_vertex_and_fill_hole(mut dcel, mut border_loop, v)
+    let min_new: u32 = iso.smallest_new_edge.idx
+    let new_edges: Vec<UndirectedEdgeHandle> = std.mem.take<Vec<UndirectedEdgeHandle>>(mut iso.new_edges)
+    dcel_legalize_edges_after_removal(mut dcel, mut new_edges, min_new)
+    dcel_cleanup_isolated_vertex(mut dcel, mut iso)
+    dcel_swap_remove_vertex(mut dcel, v)
+}
+
+/// Computes the 32-bit Hilbert curve index for 16-bit integer grid coordinates `(x, y)`.
+@inline
+priv fn hilbert_xy2d(x_in: u32, y_in: u32) -> u32 {
+    let x: u32 = x_in
+    let y: u32 = y_in
+    let d: u32 = 0u32
+    let s: u32 = 32768u32
+    while s > 0u32 {
+        let rx: u32 = if (x & s) != 0u32 { 1u32 } else { 0u32 }
+        let ry: u32 = if (y & s) != 0u32 { 1u32 } else { 0u32 }
+        d = d + s * s * ((3u32 * rx) ^ ry)
+        if ry == 0u32 {
+            if rx == 1u32 {
+                x = 65535u32 - x
+                y = 65535u32 - y
+            }
+            let tmp: u32 = x
+            x = y
+            y = tmp
+        }
+        s = s >> 1u32
+    }
+    d
+}
+
+/// Validates all points and returns their indices sorted along a 2D Hilbert curve for O(1)-walk bulk load.
+pub fn hilbert_sort_indices(points: [Point2]) -> Vec<u64> fails { InsertionError } {
+    let n: u64 = points.len
+    if n == 0u64 {
+        return Vec.new<u64>()
+    }
+    validate_point(points[0u64])?
+    let min_x: f64 = points[0u64].x
+    let max_x: f64 = min_x
+    let min_y: f64 = points[0u64].y
+    let max_y: f64 = min_y
+    for i in 1u64..n {
+        let p: Point2 = points[i]
+        validate_point(p)?
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+
+    let dx: f64 = max_x - min_x
+    let dy: f64 = max_y - min_y
+    let inv_x: f64 = if dx > 0.0 { 65535.0 / dx } else { 0.0 }
+    let inv_y: f64 = if dy > 0.0 { 65535.0 / dy } else { 0.0 }
+
+    let keys: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let p: Point2 = points[i]
+        let qx: u32 = if inv_x > 0.0 {
+            let v: f64 = (p.x - min_x) * inv_x
+            if v <= 0.0 { 0u32 } else if v >= 65535.0 { 65535u32 } else { v.to_u32() }
+        } else {
+            0u32
+        }
+        let qy: u32 = if inv_y > 0.0 {
+            let v: f64 = (p.y - min_y) * inv_y
+            if v <= 0.0 { 0u32 } else if v >= 65535.0 { 65535u32 } else { v.to_u32() }
+        } else {
+            0u32
+        }
+        let hkey: u64 = hilbert_xy2d(qx, qy).to_u64()
+        keys.push((hkey << 32u64) | (i & 0xffff_ffffu64))
+    }
+    keys.sort()
+    keys
+}

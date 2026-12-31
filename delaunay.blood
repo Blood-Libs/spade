@@ -1,0 +1,344 @@
+/// 2D Delaunay triangulation backed by the flat-arena DCEL and exact Shewchuk predicates.
+namespace spade
+
+/// A two-dimensional Delaunay triangulation maintaining the empty-circumcircle property.
+pub struct DelaunayTriangulation {
+    pub dcel: Dcel,
+    priv last_hint: u32,
+}
+
+/// Creates an empty Delaunay triangulation.
+pub fn DelaunayTriangulation.new() -> DelaunayTriangulation {
+    DelaunayTriangulation { dcel: Dcel.new(), last_hint: 0u32 }
+}
+
+/// Creates an empty Delaunay triangulation with pre-allocated arena capacities.
+pub fn DelaunayTriangulation.with_capacity(
+    num_vertices: u64,
+    num_undirected_edges: u64,
+    num_faces: u64,
+) -> DelaunayTriangulation {
+    DelaunayTriangulation {
+        dcel: Dcel.with_capacity(num_vertices, num_undirected_edges, num_faces),
+        last_hint: 0u32,
+    }
+}
+
+/// Clears all vertices, edges, and inner faces while retaining arena allocations.
+pub fn DelaunayTriangulation.clear(mut dt: DelaunayTriangulation) {
+    dt.dcel.clear()
+    dt.last_hint = 0u32
+}
+
+/// Inserts a point using a spatial hint vertex. Returns its handle (or updates an existing vertex
+/// at the exact same coordinates).
+pub fn DelaunayTriangulation.insert_with_hint(
+    mut dt: DelaunayTriangulation,
+    p: Point2,
+    hint: VertexHandle,
+) -> VertexHandle fails { InsertionError } {
+    validate_point(p)?
+    let (v, _): (VertexHandle, u64) = dcel_insert_point(mut dt.dcel, p, hint)
+    dt.last_hint = v.idx
+    v
+}
+
+/// Inserts a point using the last-used vertex as a spatial hint.
+pub fn DelaunayTriangulation.insert(
+    mut dt: DelaunayTriangulation,
+    p: Point2,
+) -> VertexHandle fails { InsertionError } {
+    dt.insert_with_hint(p, VertexHandle.new(dt.last_hint))?
+}
+
+/// Bulk-loads a slice of points using 2D Hilbert spatial ordering for O(1)-walk localized insertion.
+pub fn DelaunayTriangulation.bulk_load(points: [Point2]) -> DelaunayTriangulation fails { InsertionError } {
+    let n: u64 = points.len
+    if n == 0u64 {
+        return DelaunayTriangulation.new()
+    }
+    let keys: Vec<u64> = hilbert_sort_indices(points)?
+    let dt: DelaunayTriangulation = DelaunayTriangulation.with_capacity(n, n * 3u64, n * 2u64)
+    let hint: VertexHandle = VertexHandle.new(0u32)
+    for i in 0u64..n {
+        let idx: u64 = keys[i] & 0xffff_ffffu64
+        let (v, _): (VertexHandle, u64) = dcel_insert_point(mut dt.dcel, points[idx], hint)
+        hint = v
+    }
+    dt.last_hint = hint.idx
+    dt
+}
+
+/// Zero-allocation exact point location using an explicit hint vertex.
+@inline
+pub fn DelaunayTriangulation.locate_with_hint(
+    dt: DelaunayTriangulation,
+    point: Point2,
+    hint: VertexHandle,
+) -> PositionInTriangulation {
+    locate_with_hint_core(dt.dcel, point, hint)
+}
+
+/// Zero-allocation exact point location using the internal last-used hint.
+@inline
+pub fn DelaunayTriangulation.locate(
+    dt: DelaunayTriangulation,
+    point: Point2,
+) -> PositionInTriangulation {
+    locate_with_hint_core(dt.dcel, point, VertexHandle.new(dt.last_hint))
+}
+
+/// Zero-allocation vertex lookup at an exact coordinate.
+@inline
+pub fn DelaunayTriangulation.locate_vertex(
+    dt: DelaunayTriangulation,
+    point: Point2,
+) -> Option<VertexHandle> {
+    match dt.locate(point) {
+        PositionInTriangulation.OnVertex(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Zero-allocation nearest-neighbor lookup using an explicit hint vertex.
+@inline
+pub fn DelaunayTriangulation.nearest_neighbor_with_hint(
+    dt: DelaunayTriangulation,
+    point: Point2,
+    hint: VertexHandle,
+) -> Option<VertexHandle> {
+    nearest_neighbor_core(dt.dcel, point, hint)
+}
+
+/// Zero-allocation nearest-neighbor lookup.
+@inline
+pub fn DelaunayTriangulation.nearest_neighbor(
+    dt: DelaunayTriangulation,
+    point: Point2,
+) -> Option<VertexHandle> {
+    nearest_neighbor_core(dt.dcel, point, VertexHandle.new(dt.last_hint))
+}
+
+/// Removes vertex `v` from the triangulation, restoring the Delaunay invariant.
+/// Invalidates existing handles (swap-remove compaction).
+pub fn DelaunayTriangulation.remove(mut dt: DelaunayTriangulation, v: VertexHandle) -> Point2 {
+    let (pos, _): (Point2, Option<VertexHandle>) = dcel_remove_vertex(mut dt.dcel, v)
+    let nv: u64 = dt.dcel.num_vertices()
+    if nv == 0u64 {
+        dt.last_hint = 0u32
+    } else if dt.last_hint.to_u64() >= nv {
+        dt.last_hint = (nv - 1u64).to_u32()
+    }
+    pos
+}
+
+/// Locates and removes the vertex at exact coordinate `point`, if present.
+pub fn DelaunayTriangulation.locate_and_remove(
+    mut dt: DelaunayTriangulation,
+    point: Point2,
+) -> Option<Point2> {
+    match dt.locate(point) {
+        PositionInTriangulation.OnVertex(v) => .Some(dt.remove(v)),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn DelaunayTriangulation.num_vertices(dt: DelaunayTriangulation) -> u64 {
+    dt.dcel.num_vertices()
+}
+
+@inline
+pub fn DelaunayTriangulation.num_all_faces(dt: DelaunayTriangulation) -> u64 {
+    dt.dcel.num_all_faces()
+}
+
+@inline
+pub fn DelaunayTriangulation.num_inner_faces(dt: DelaunayTriangulation) -> u64 {
+    dt.dcel.num_inner_faces()
+}
+
+@inline
+pub fn DelaunayTriangulation.num_undirected_edges(dt: DelaunayTriangulation) -> u64 {
+    dt.dcel.num_undirected_edges()
+}
+
+@inline
+pub fn DelaunayTriangulation.num_directed_edges(dt: DelaunayTriangulation) -> u64 {
+    dt.dcel.num_directed_edges()
+}
+
+@inline
+pub fn DelaunayTriangulation.num_convex_hull_edges(dt: DelaunayTriangulation) -> u64 {
+    dt.dcel.convex_hull_size()
+}
+
+@inline
+pub fn DelaunayTriangulation.convex_hull_size(dt: DelaunayTriangulation) -> u64 {
+    dt.dcel.convex_hull_size()
+}
+
+@inline
+pub fn DelaunayTriangulation.all_vertices_on_line(dt: DelaunayTriangulation) -> bool {
+    dt.dcel.all_vertices_on_line()
+}
+
+@inline
+pub fn DelaunayTriangulation.vertex_pos(dt: DelaunayTriangulation, v: VertexHandle) -> Point2 {
+    dt.dcel.vertex_pos(v)
+}
+
+@inline
+pub fn DelaunayTriangulation.face_vertices(dt: DelaunayTriangulation, f: FaceHandle) -> [VertexHandle; 3] {
+    dt.dcel.face_vertices(f)
+}
+
+@inline
+pub fn DelaunayTriangulation.face_positions(dt: DelaunayTriangulation, f: FaceHandle) -> [Point2; 3] {
+    dt.dcel.face_positions(f)
+}
+
+@inline
+pub fn DelaunayTriangulation.face_circumcircle(dt: DelaunayTriangulation, f: FaceHandle) -> (Point2, f64) {
+    dt.dcel.face_circumcircle(f)
+}
+
+@inline
+pub fn DelaunayTriangulation.face_circumcenter(dt: DelaunayTriangulation, f: FaceHandle) -> Point2 {
+    dt.dcel.face_circumcenter(f)
+}
+
+@inline
+pub fn DelaunayTriangulation.face_area(dt: DelaunayTriangulation, f: FaceHandle) -> f64 {
+    dt.dcel.face_area(f)
+}
+
+@inline
+pub fn DelaunayTriangulation.get_edge_from_neighbors(
+    dt: DelaunayTriangulation,
+    from_v: VertexHandle,
+    to_v: VertexHandle,
+) -> Option<DirectedEdgeHandle> {
+    dt.dcel.get_edge_from_neighbors(from_v, to_v)
+}
+
+/// Returns all vertex handles `0..num_vertices`.
+pub fn DelaunayTriangulation.vertices(dt: DelaunayTriangulation) -> Vec<VertexHandle> {
+    let n: u64 = dt.num_vertices()
+    let out: Vec<VertexHandle> = Vec.with_capacity<VertexHandle>(n)
+    for i in 0u64..n {
+        out.push(VertexHandle.new(i.to_u32()))
+    }
+    out
+}
+
+/// Returns all inner face handles `1..num_all_faces`.
+pub fn DelaunayTriangulation.inner_faces(dt: DelaunayTriangulation) -> Vec<FaceHandle> {
+    let n: u64 = dt.num_inner_faces()
+    let out: Vec<FaceHandle> = Vec.with_capacity<FaceHandle>(n)
+    for i in 1u64..(n + 1u64) {
+        out.push(FaceHandle.new(i.to_u32()))
+    }
+    out
+}
+
+/// Returns all undirected edge handles `0..num_undirected_edges`.
+pub fn DelaunayTriangulation.undirected_edges(dt: DelaunayTriangulation) -> Vec<UndirectedEdgeHandle> {
+    let n: u64 = dt.num_undirected_edges()
+    let out: Vec<UndirectedEdgeHandle> = Vec.with_capacity<UndirectedEdgeHandle>(n)
+    for i in 0u64..n {
+        out.push(UndirectedEdgeHandle.new(i.to_u32()))
+    }
+    out
+}
+
+/// Returns all directed edge handles `0..num_directed_edges`.
+pub fn DelaunayTriangulation.directed_edges(dt: DelaunayTriangulation) -> Vec<DirectedEdgeHandle> {
+    let n: u64 = dt.num_directed_edges()
+    let out: Vec<DirectedEdgeHandle> = Vec.with_capacity<DirectedEdgeHandle>(n)
+    for i in 0u64..n {
+        out.push(DirectedEdgeHandle.new(i.to_u32()))
+    }
+    out
+}
+
+/// Returns all convex hull directed edges in clockwise order (outer face loop).
+pub fn DelaunayTriangulation.convex_hull(dt: DelaunayTriangulation) -> Vec<DirectedEdgeHandle> {
+    let start_opt: Option<DirectedEdgeHandle> = dt.dcel.face_edge(OUTER_FACE)
+    let .Some(start) = start_opt else { return Vec.new<DirectedEdgeHandle>() }
+    let out: Vec<DirectedEdgeHandle> = Vec.with_capacity<DirectedEdgeHandle>(dt.convex_hull_size())
+    let cur: DirectedEdgeHandle = start
+    while true {
+        out.push(cur)
+        cur = dt.dcel.next(cur)
+        if cur == start {
+            break
+        }
+    }
+    out
+}
+
+/// Returns all outgoing directed edges of vertex `v` in counterclockwise order.
+pub fn DelaunayTriangulation.out_edges(
+    dt: DelaunayTriangulation,
+    v: VertexHandle,
+) -> Vec<DirectedEdgeHandle> {
+    let start_opt: Option<DirectedEdgeHandle> = dt.dcel.vertex_out_edge(v)
+    let .Some(start) = start_opt else { return Vec.new<DirectedEdgeHandle>() }
+    let out: Vec<DirectedEdgeHandle> = Vec.new<DirectedEdgeHandle>()
+    let cur: DirectedEdgeHandle = start
+    while true {
+        out.push(cur)
+        cur = dt.dcel.ccw(cur)
+        if cur == start {
+            break
+        }
+    }
+    out
+}
+
+/// Full invariant verifier: DCEL topology, Euler formula `V - E + F = 2`, CCW inner faces,
+/// hull convexity, and empty-circumcircle Delaunay property on every interior edge.
+pub fn DelaunayTriangulation.verify_invariants(dt: DelaunayTriangulation) -> bool {
+    if !dt.dcel.verify_topology() {
+        return false
+    }
+    let nf: u64 = dt.num_all_faces()
+    for fi in 1u64..nf {
+        let p: [Point2; 3] = dt.face_positions(FaceHandle.new(fi.to_u32()))
+        if !side_query(p[0u64], p[1u64], p[2u64]).is_on_left_side() {
+            return false
+        }
+    }
+    if nf > 1u64 {
+        let hull: Vec<DirectedEdgeHandle> = dt.convex_hull()
+        if hull.len() != dt.convex_hull_size() {
+            return false
+        }
+        let nv: u64 = dt.num_vertices()
+        for hi in 0u64..hull.len() {
+            let e: DirectedEdgeHandle = hull[hi]
+            for vi in 0u64..nv {
+                let vp: Point2 = dt.vertex_pos(VertexHandle.new(vi.to_u32()))
+                if !dt.dcel.edge_side_query(e, vp).is_on_right_side_or_on_line() {
+                    return false
+                }
+            }
+        }
+    }
+    let ne: u64 = dt.num_undirected_edges()
+    for ui in 0u64..ne {
+        let e: DirectedEdgeHandle = UndirectedEdgeHandle.new(ui.to_u32()).as_directed()
+        let r: DirectedEdgeHandle = e.rev()
+        if !dt.dcel.is_outer_edge(e) && !dt.dcel.is_outer_edge(r) {
+            let opp_l: Point2 = dt.dcel.vertex_pos(dt.dcel.from(dt.dcel.prev(e)))
+            let opp_r: Point2 = dt.dcel.vertex_pos(dt.dcel.from(dt.dcel.prev(r)))
+            let p_from: Point2 = dt.dcel.vertex_pos(dt.dcel.from(e))
+            let p_to: Point2 = dt.dcel.vertex_pos(dt.dcel.to(e))
+            if contained_in_circumference(p_from, p_to, opp_l, opp_r) {
+                return false
+            }
+        }
+    }
+    true
+}

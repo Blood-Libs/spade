@@ -1,0 +1,240 @@
+/// Unit tests for DelaunayTriangulation: insertion, bulk_load, locate, nearest_neighbor, removal.
+namespace spade
+
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn make_random_points(count: u64, seed: u64) -> Vec<Point2> {
+    let out: Vec<Point2> = Vec.with_capacity<Point2>(count)
+    let s: u64 = seed
+    for _ in 0u64..count {
+        s = lcg_next(s)
+        let x: f64 = ((s >> 11u64).to_f64() / 9007199254740992.0) * 2.0 - 1.0
+        s = lcg_next(s)
+        let y: f64 = ((s >> 11u64).to_f64() / 9007199254740992.0) * 2.0 - 1.0
+        out.push(Point2.new(x, y))
+    }
+    out
+}
+
+test "delaunay small states: empty, 1, 2, 3, 5 vertices and duplicates" {
+    let dt: DelaunayTriangulation = DelaunayTriangulation.new()
+    assert dt.num_vertices() == 0u64
+    assert dt.num_all_faces() == 1u64
+    assert dt.num_inner_faces() == 0u64
+    assert dt.num_undirected_edges() == 0u64
+    assert dt.locate(Point2.new(0.0, 0.0)) == PositionInTriangulation.NoTriangulation
+    assert dt.nearest_neighbor(Point2.new(0.0, 0.0)) == .None
+    assert dt.verify_invariants()
+
+    let v0: VertexHandle = dt.insert(Point2.new(1.0, 0.0))?
+    assert dt.num_vertices() == 1u64
+    assert dt.locate(Point2.new(1.0, 0.0)) == PositionInTriangulation.OnVertex(v0)
+    assert dt.locate(Point2.new(2.0, 0.0)) == PositionInTriangulation.NoTriangulation
+    assert dt.nearest_neighbor(Point2.new(5.0, 5.0)) == .Some(v0)
+    // Duplicate of first vertex updates in place
+    let v0_dup: VertexHandle = dt.insert(Point2.new(1.0, 0.0))?
+    assert v0_dup == v0 && dt.num_vertices() == 1u64
+    assert dt.verify_invariants()
+
+    let _ = dt.insert(Point2.new(0.0, 1.0))?
+    assert dt.num_vertices() == 2u64
+    assert dt.num_undirected_edges() == 1u64
+    assert dt.num_inner_faces() == 0u64
+    assert dt.all_vertices_on_line()
+    assert dt.verify_invariants()
+
+    let _ = dt.insert(Point2.new(0.433833144214401, 0.9009932313736029))?
+    assert dt.num_vertices() == 3u64
+    assert dt.num_inner_faces() == 1u64
+    assert dt.num_undirected_edges() == 3u64
+    assert dt.verify_invariants()
+
+    let _ = dt.insert(Point2.new(2.0, 2.0))?
+    assert dt.verify_invariants()
+    let _ = dt.insert(Point2.new(0.5, 0.25))?
+    assert dt.num_vertices() == 5u64
+    assert dt.verify_invariants()
+
+    // Re-inserting duplicates preserves vertex count and invariants
+    let _ = dt.insert(Point2.new(2.0, 2.0))?
+    let _ = dt.insert(Point2.new(0.5, 0.25))?
+    assert dt.num_vertices() == 5u64
+    assert dt.verify_invariants()
+}
+
+test "delaunay collinear line, off-line transition, edges, and grid" {
+    let dt: DelaunayTriangulation = DelaunayTriangulation.new()
+    for i in 0u64..40u64 {
+        let x: f64 = i.to_f64() - 20.0
+        let _ = dt.insert(Point2.new(x, 0.0))?
+    }
+    assert dt.num_vertices() == 40u64
+    assert dt.all_vertices_on_line()
+    assert dt.num_undirected_edges() == 39u64
+    assert dt.verify_invariants()
+
+    // Check collinear locate variants
+    assert dt.locate(Point2.new(0.0, 0.0)) is PositionInTriangulation.OnVertex(_)
+    assert dt.locate(Point2.new(0.5, 0.0)) is PositionInTriangulation.OnEdge(_)
+    assert dt.locate(Point2.new(100.0, 0.0)) is PositionInTriangulation.OutsideOfConvexHull(_)
+    assert dt.locate(Point2.new(0.0, 5.0)) is PositionInTriangulation.OutsideOfConvexHull(_)
+
+    // Transition from collinear to 2D
+    let _ = dt.insert(Point2.new(0.0, 1.0))?
+    assert !dt.all_vertices_on_line()
+    assert dt.num_vertices() == 41u64
+    assert dt.num_inner_faces() == 39u64
+    assert dt.verify_invariants()
+
+    // Regular cocircular grid (7 x 10 = 70 points) stresses exact incircle!
+    let grid: DelaunayTriangulation = DelaunayTriangulation.new()
+    for y in 0u64..10u64 {
+        for x in 0u64..7u64 {
+            let _ = grid.insert(Point2.new(x.to_f64(), y.to_f64()))?
+        }
+    }
+    assert grid.num_vertices() == 70u64
+    assert grid.num_inner_faces() == 2u64 * 6u64 * 9u64
+    assert grid.convex_hull_size() == 2u64 * (6u64 + 9u64)
+    assert grid.verify_invariants()
+}
+
+test "delaunay points on circle and insertion on edges" {
+    let dt: DelaunayTriangulation = DelaunayTriangulation.new()
+    for i in 0u64..48u64 {
+        let ang: f64 = std.f64.TAU * (i.to_f64() / 48.0)
+        let _ = dt.insert(Point2.new(ang.cos(), ang.sin()))?
+    }
+    assert dt.num_vertices() == 48u64
+    assert dt.convex_hull_size() == 48u64
+    assert dt.num_inner_faces() == 46u64
+    assert dt.verify_invariants()
+
+    // Insert directly on interior and hull edges
+    let sq: DelaunayTriangulation = DelaunayTriangulation.bulk_load([
+        Point2.new(0.0, 0.0),
+        Point2.new(1.0, 0.0),
+        Point2.new(1.0, 1.0),
+        Point2.new(0.0, 1.0),
+    ])?
+    let _ = sq.insert(Point2.new(0.5, 0.5))?
+    assert sq.verify_invariants()
+    let _ = sq.insert(Point2.new(0.0, 0.4))?
+    assert sq.verify_invariants()
+    let _ = sq.insert(Point2.new(1.0, 0.5))?
+    assert sq.verify_invariants()
+    let _ = sq.insert(Point2.new(0.5, 1.0))?
+    assert sq.verify_invariants()
+    let _ = sq.insert(Point2.new(0.7, 0.0))?
+    assert sq.num_vertices() == 9u64
+    assert sq.verify_invariants()
+}
+
+test "delaunay bulk_load vs insert parity and nearest_neighbor oracle" {
+    let pts: Vec<Point2> = make_random_points(80u64, 0x1234_5678_9abc_def0u64)
+    let dt_bulk: DelaunayTriangulation = DelaunayTriangulation.bulk_load(pts.view_of())?
+    let dt_inc: DelaunayTriangulation = DelaunayTriangulation.new()
+    for i in 0u64..pts.len() {
+        let _ = dt_inc.insert(pts[i])?
+    }
+
+    assert dt_bulk.verify_invariants()
+    assert dt_inc.verify_invariants()
+    assert dt_bulk.num_vertices() == dt_inc.num_vertices()
+    assert dt_bulk.num_inner_faces() == dt_inc.num_inner_faces()
+    assert dt_bulk.num_undirected_edges() == dt_inc.num_undirected_edges()
+    assert dt_bulk.convex_hull_size() == dt_inc.convex_hull_size()
+
+    // Nearest neighbor vs brute force oracle over 150 query points
+    let queries: Vec<Point2> = make_random_points(150u64, 0xfedc_ba98_7654_3210u64)
+    for qi in 0u64..queries.len() {
+        let q: Point2 = queries[qi]
+        let nn_v: VertexHandle = dt_bulk.nearest_neighbor(q) ?? VertexHandle.new(0u32)
+        let nn_p: Point2 = dt_bulk.vertex_pos(nn_v)
+        let best_p: Point2 = pts[0u64]
+        let best_d: f64 = best_p.distance_2(q)
+        for pi in 1u64..pts.len() {
+            let d: f64 = pts[pi].distance_2(q)
+            if d < best_d {
+                best_d = d
+                best_p = pts[pi]
+            }
+        }
+        assert nn_p == best_p
+
+        // Verify locate consistency
+        match dt_bulk.locate(q) {
+            PositionInTriangulation.OnVertex(v) => assert dt_bulk.vertex_pos(v) == q,
+            PositionInTriangulation.OnEdge(e) => {
+                assert dt_bulk.dcel.edge_side_query(e, q).is_on_line()
+            }
+            PositionInTriangulation.OnFace(f) => {
+                let fp: [Point2; 3] = dt_bulk.face_positions(f)
+                assert side_query(fp[0u64], fp[1u64], q).is_on_left_side()
+                assert side_query(fp[1u64], fp[2u64], q).is_on_left_side()
+                assert side_query(fp[2u64], fp[0u64], q).is_on_left_side()
+            }
+            PositionInTriangulation.OutsideOfConvexHull(e) => {
+                assert dt_bulk.dcel.is_outer_edge(e)
+                assert dt_bulk.dcel.edge_side_query(e, q).is_on_left_side()
+            }
+            PositionInTriangulation.NoTriangulation => assert false,
+        }
+    }
+}
+
+test "delaunay vertex removal: interior, hull, degenerate, and bulk removals" {
+    // Degenerate collinear removals
+    let line: DelaunayTriangulation = DelaunayTriangulation.bulk_load([
+        Point2.new(0.0, 0.0),
+        Point2.new(1.0, 0.0),
+        Point2.new(2.0, 0.0),
+        Point2.new(3.0, 0.0),
+    ])?
+    let _ = line.locate_and_remove(Point2.new(1.0, 0.0))
+    assert line.num_vertices() == 3u64 && line.verify_invariants()
+    let _ = line.locate_and_remove(Point2.new(3.0, 0.0))
+    assert line.num_vertices() == 2u64 && line.verify_invariants()
+    let _ = line.locate_and_remove(Point2.new(0.0, 0.0))
+    assert line.num_vertices() == 1u64 && line.verify_invariants()
+    let _ = line.locate_and_remove(Point2.new(2.0, 0.0))
+    assert line.num_vertices() == 0u64 && line.verify_invariants()
+
+    // Remove half of a 70-point triangulation (mix of interior and hull vertices)
+    let pts: Vec<Point2> = make_random_points(70u64, 0x55aa_1122_3344_5566u64)
+    let dt: DelaunayTriangulation = DelaunayTriangulation.bulk_load(pts.view_of())?
+    for _ in 0u64..35u64 {
+        let _ = dt.remove(VertexHandle.new(3u32))
+        assert dt.verify_invariants()
+    }
+    assert dt.num_vertices() == 35u64
+    assert dt.inner_faces().len() == dt.num_inner_faces()
+    assert dt.vertices().len() == dt.num_vertices()
+    assert dt.undirected_edges().len() == dt.num_undirected_edges()
+    assert dt.directed_edges().len() == dt.num_directed_edges()
+}
+
+test "delaunay clear and reuse retains correctness" {
+    let dt: DelaunayTriangulation = DelaunayTriangulation.with_capacity(16u64, 48u64, 32u64)
+    let _ = dt.insert(Point2.new(0.0, 0.0))?
+    let _ = dt.insert(Point2.new(2.0, 0.0))?
+    let _ = dt.insert(Point2.new(1.0, 2.0))?
+    assert dt.num_inner_faces() == 1u64
+    assert (dt.face_area(FaceHandle.new(1u32)) - 2.0).abs() < 1e-12
+
+    dt.clear()
+    assert dt.num_vertices() == 0u64
+    assert dt.num_inner_faces() == 0u64
+    assert dt.num_undirected_edges() == 0u64
+    assert dt.verify_invariants()
+
+    let _ = dt.insert(Point2.new(-1.0, -1.0))?
+    let _ = dt.insert(Point2.new(3.0, -1.0))?
+    let _ = dt.insert(Point2.new(1.0, 3.0))?
+    assert dt.num_vertices() == 3u64
+    assert dt.num_inner_faces() == 1u64
+    assert dt.verify_invariants()
+}

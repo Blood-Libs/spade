@@ -1,0 +1,247 @@
+/// Voronoi diagram dual extraction, circumcenter geometry, cell area, and box clipping.
+namespace spade
+
+/// A vertex of the dual Voronoi diagram: either a finite circumcenter of an inner Delaunay
+/// triangle (`Inner`) or a point at infinity along the normal of a convex hull edge (`Outer`).
+@derive(Copy, std.Eq, std.Show)
+pub enum VoronoiVertex {
+    Inner(FaceHandle),
+    Outer(DirectedEdgeHandle),
+}
+
+/// An undirected edge of the dual Voronoi diagram, paired with its dual Delaunay edge.
+@derive(Copy, std.Eq, std.Show)
+pub struct VoronoiEdge {
+    pub delaunay_edge: UndirectedEdgeHandle,
+    pub from: VoronoiVertex,
+    pub to: VoronoiVertex,
+}
+
+/// Dual Voronoi cell corresponding to a Delaunay vertex (`site`).
+pub struct VoronoiCell {
+    pub site: VertexHandle,
+    pub is_bounded: bool,
+    pub vertices: Vec<Point2>,
+    pub outer_rays: Vec<Point2>,
+}
+
+/// Returns the direction vector parallel to the Voronoi edge dual to `delaunay_edge`
+/// (obtained by rotating `to - from` by +90 degrees CCW; points outward when `delaunay_edge` is
+/// an outer-face hull edge).
+@inline
+pub fn voronoi_edge_direction(dcel: Dcel, delaunay_edge: DirectedEdgeHandle) -> Point2 {
+    let p_from: Point2 = dcel.vertex_pos(dcel.from(delaunay_edge))
+    let p_to: Point2 = dcel.vertex_pos(dcel.to(delaunay_edge))
+    let diff: Point2 = p_to.sub(p_from)
+    Point2.new(-diff.y, diff.x)
+}
+
+/// Returns the finite position of a `VoronoiVertex`, or `.None` if it is an `Outer` ray.
+@inline
+pub fn VoronoiVertex.position(vv: VoronoiVertex, dt: DelaunayTriangulation) -> Option<Point2> {
+    match vv {
+        VoronoiVertex.Inner(f) => .Some(dt.face_circumcenter(f)),
+        VoronoiVertex.Outer(_) => .None,
+    }
+}
+
+/// Extracts all undirected edges of the Voronoi diagram dual to `dt`.
+pub fn DelaunayTriangulation.voronoi_edges(dt: DelaunayTriangulation) -> Vec<VoronoiEdge> {
+    let ne: u64 = dt.num_undirected_edges()
+    let out: Vec<VoronoiEdge> = Vec.with_capacity<VoronoiEdge>(ne)
+    for ui in 0u64..ne {
+        let u: UndirectedEdgeHandle = UndirectedEdgeHandle.new(ui.to_u32())
+        let e: DirectedEdgeHandle = u.as_directed()
+        let r: DirectedEdgeHandle = e.rev()
+        let f_from: FaceHandle = dt.dcel.face_of(e)
+        let f_to: FaceHandle = dt.dcel.face_of(r)
+        let v_from: VoronoiVertex = if f_from.is_inner() {
+            VoronoiVertex.Inner(f_from)
+        } else {
+            VoronoiVertex.Outer(e)
+        }
+        let v_to: VoronoiVertex = if f_to.is_inner() {
+            VoronoiVertex.Inner(f_to)
+        } else {
+            VoronoiVertex.Outer(r)
+        }
+        out.push(VoronoiEdge { delaunay_edge: u, from: v_from, to: v_to })
+    }
+    out
+}
+
+/// Extracts the dual Voronoi cell for site `v` with finite vertices in counterclockwise order.
+pub fn DelaunayTriangulation.voronoi_cell(
+    dt: DelaunayTriangulation,
+    v: VertexHandle,
+) -> VoronoiCell {
+    let verts: Vec<Point2> = Vec.new<Point2>()
+    let rays: Vec<Point2> = Vec.new<Point2>()
+    let bounded: bool = true
+
+    if dt.all_vertices_on_line() {
+        return VoronoiCell { site: v, is_bounded: false, vertices: verts, outer_rays: rays }
+    }
+    let out_opt: Option<DirectedEdgeHandle> = dt.dcel.vertex_out_edge(v)
+    let .Some(start) = out_opt else {
+        return VoronoiCell { site: v, is_bounded: false, vertices: verts, outer_rays: rays }
+    }
+
+    // If `v` is on the convex hull, start right after the outer-face edge so finite vertices
+    // appear as a single contiguous CCW chain between the two unbounded boundary rays.
+    let begin: DirectedEdgeHandle = start
+    let probe: DirectedEdgeHandle = start
+    while true {
+        if dt.dcel.is_outer_edge(probe) {
+            bounded = false
+            begin = dt.dcel.ccw(probe)
+            break
+        }
+        probe = dt.dcel.ccw(probe)
+        if probe == start {
+            break
+        }
+    }
+
+    let cur: DirectedEdgeHandle = begin
+    while true {
+        let f: FaceHandle = dt.dcel.face_of(cur)
+        if f.is_inner() {
+            verts.push(dt.dcel.face_circumcenter(f))
+        } else {
+            // Two infinite rays bound an unbounded cell: `prev(cur)` enters `v` along the hull
+            // and `cur` leaves `v` along the hull.
+            rays.push(voronoi_edge_direction(dt.dcel, dt.dcel.prev(cur)))
+            rays.push(voronoi_edge_direction(dt.dcel, cur))
+        }
+        cur = dt.dcel.ccw(cur)
+        if cur == begin {
+            break
+        }
+    }
+
+    VoronoiCell {
+        site: v,
+        is_bounded: bounded,
+        vertices: verts,
+        outer_rays: rays,
+    }
+}
+
+/// Extracts the dual Voronoi cells for all vertices in `dt`.
+pub fn DelaunayTriangulation.voronoi_faces(dt: DelaunayTriangulation) -> Vec<VoronoiCell> {
+    let nv: u64 = dt.num_vertices()
+    let out: Vec<VoronoiCell> = Vec.with_capacity<VoronoiCell>(nv)
+    for i in 0u64..nv {
+        out.push(dt.voronoi_cell(VertexHandle.new(i.to_u32())))
+    }
+    out
+}
+
+/// Computes the area of a bounded Voronoi cell via the shoelace formula.
+/// Returns `.None` for unbounded (convex hull) cells or degenerate triangulations.
+pub fn DelaunayTriangulation.voronoi_cell_area(
+    dt: DelaunayTriangulation,
+    v: VertexHandle,
+) -> Option<f64> {
+    let cell: VoronoiCell = dt.voronoi_cell(v)
+    if !cell.is_bounded || cell.vertices.len() < 3u64 {
+        return .None
+    }
+    let n: u64 = cell.vertices.len()
+    let sum: f64 = 0.0
+    for i in 0u64..n {
+        let a: Point2 = cell.vertices[i]
+        let b: Point2 = cell.vertices[if i + 1u64 == n { 0u64 } else { i + 1u64 }]
+        sum = sum + (a.x * b.y - a.y * b.x)
+    }
+    .Some(sum.abs() * 0.5)
+}
+
+/// Clips polygon `poly` against half-plane `ax * x + ay * y + c >= 0` (Sutherland-Hodgman).
+priv fn clip_half_plane(move poly: Vec<Point2>, ax: f64, ay: f64, c: f64) -> Vec<Point2> {
+    let n: u64 = poly.len()
+    if n == 0u64 {
+        return poly
+    }
+    let out: Vec<Point2> = Vec.with_capacity<Point2>(n + 1u64)
+    for i in 0u64..n {
+        let a: Point2 = poly[i]
+        let b: Point2 = poly[if i + 1u64 == n { 0u64 } else { i + 1u64 }]
+        let da: f64 = ax * a.x + ay * a.y + c
+        let db: f64 = ax * b.x + ay * b.y + c
+        let ina: bool = da >= 0.0
+        let inb: bool = db >= 0.0
+        if ina && inb {
+            out.push(b)
+        } else if ina && !inb {
+            let denom: f64 = da - db
+            if denom != 0.0 {
+                let t: f64 = da / denom
+                out.push(Point2.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+            }
+        } else if !ina && inb {
+            let denom: f64 = da - db
+            if denom != 0.0 {
+                let t: f64 = da / denom
+                out.push(Point2.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+            }
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// Returns the Voronoi cell of `v` clipped to the axis-aligned box `[min_x, max_x] x [min_y, max_y]`.
+/// Works for both bounded interior cells and unbounded convex-hull cells.
+pub fn DelaunayTriangulation.voronoi_cell_clipped(
+    dt: DelaunayTriangulation,
+    v: VertexHandle,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> Vec<Point2> {
+    if min_x > max_x || min_y > max_y {
+        return Vec.new<Point2>()
+    }
+    let cell: VoronoiCell = dt.voronoi_cell(v)
+    let poly: Vec<Point2> = Vec.new<Point2>()
+    if cell.is_bounded {
+        for i in 0u64..cell.vertices.len() {
+            poly.push(cell.vertices[i])
+        }
+    } else if !cell.vertices.is_empty() && cell.outer_rays.len() >= 2u64 {
+        let span: f64 = (max_x - min_x) + (max_y - min_y) + 1.0
+        let far: f64 = span * 8.0
+        // `outer_rays[1]` corresponds to the outgoing hull edge (starts before `vertices[0]`),
+        // `outer_rays[0]` corresponds to the incoming hull edge (leaves after `vertices[last]`).
+        let r_start: Point2 = cell.outer_rays[1u64]
+        let r_end: Point2 = cell.outer_rays[0u64]
+        let rs_len: f64 = r_start.length2().sqrt()
+        let re_len: f64 = r_end.length2().sqrt()
+        let d_start: Point2 = if rs_len > 0.0 { r_start.mul(far / rs_len) } else { r_start }
+        let d_end: Point2 = if re_len > 0.0 { r_end.mul(far / re_len) } else { r_end }
+
+        let first_v: Point2 = cell.vertices[0u64]
+        let last_v: Point2 = cell.vertices[cell.vertices.len() - 1u64]
+        let p_far_start: Point2 = first_v.add(d_start)
+        let p_far_end: Point2 = last_v.add(d_end)
+
+        poly.push(p_far_start)
+        for i in 0u64..cell.vertices.len() {
+            poly.push(cell.vertices[i])
+        }
+        poly.push(p_far_end)
+        // Close far cap along bisector direction so the outer wedge covers the full box
+        let mid_dir: Point2 = d_start.add(d_end)
+        if mid_dir.length2() > 0.0 {
+            let cap: Point2 = dt.vertex_pos(v).add(mid_dir)
+            poly.push(cap)
+        }
+    }
+    poly = clip_half_plane(move poly, 1.0, 0.0, -min_x)
+    poly = clip_half_plane(move poly, -1.0, 0.0, max_x)
+    poly = clip_half_plane(move poly, 0.0, 1.0, -min_y)
+    clip_half_plane(move poly, 0.0, -1.0, max_y)
+}

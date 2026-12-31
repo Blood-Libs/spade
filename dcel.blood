@@ -1,0 +1,401 @@
+/// Flat-arena Doubly Connected Edge List (DCEL) half-edge mesh with compact `u32` handles.
+namespace spade
+
+/// Vertex record in the flat DCEL arena.
+@derive(Copy, std.Eq, std.Show)
+pub struct VertexEntry {
+    pub pos: Point2,
+    pub out_edge: u32,
+}
+
+/// Directed half-edge record in the flat DCEL arena.
+@derive(Copy, std.Eq, std.Show)
+pub struct HalfEdgeEntry {
+    pub next: u32,
+    pub prev: u32,
+    pub face: u32,
+    pub origin: u32,
+}
+
+/// Paired undirected edge record storing its two twin half-edges and CDT constraint flag.
+@derive(Copy, std.Eq, std.Show)
+pub struct EdgeEntry {
+    pub h0: HalfEdgeEntry,
+    pub h1: HalfEdgeEntry,
+    pub is_constraint: bool,
+}
+
+/// Face record storing one incident half-edge (or `NO_HANDLE` when `< 2` vertices).
+@derive(Copy, std.Eq, std.Show)
+pub struct FaceEntry {
+    pub adjacent_edge: u32,
+}
+
+/// Flat-arena DCEL half-edge mesh shared by `DelaunayTriangulation` and
+/// `ConstrainedDelaunayTriangulation`.
+pub struct Dcel {
+    pub vertices: Vec<VertexEntry>,
+    pub edges: Vec<EdgeEntry>,
+    pub faces: Vec<FaceEntry>,
+}
+
+pub fn Dcel.new() -> Dcel {
+    let faces: Vec<FaceEntry> = Vec.with_capacity<FaceEntry>(1u64)
+    faces.push(FaceEntry { adjacent_edge: NO_HANDLE })
+    Dcel {
+        vertices: Vec.new<VertexEntry>(),
+        edges: Vec.new<EdgeEntry>(),
+        faces: faces,
+    }
+}
+
+pub fn Dcel.with_capacity(num_v: u64, num_e: u64, num_f: u64) -> Dcel {
+    let fcap: u64 = if num_f < 1u64 { 1u64 } else { num_f }
+    let faces: Vec<FaceEntry> = Vec.with_capacity<FaceEntry>(fcap)
+    faces.push(FaceEntry { adjacent_edge: NO_HANDLE })
+    Dcel {
+        vertices: Vec.with_capacity<VertexEntry>(num_v),
+        edges: Vec.with_capacity<EdgeEntry>(num_e),
+        faces: faces,
+    }
+}
+
+pub fn Dcel.clear(mut dcel: Dcel) {
+    dcel.vertices.clear()
+    dcel.edges.clear()
+    dcel.faces.truncate(1u64)
+    dcel.faces[0u64] = FaceEntry { adjacent_edge: NO_HANDLE }
+}
+
+@inline
+pub fn Dcel.num_vertices(dcel: Dcel) -> u64 {
+    dcel.vertices.len()
+}
+
+@inline
+pub fn Dcel.num_undirected_edges(dcel: Dcel) -> u64 {
+    dcel.edges.len()
+}
+
+@inline
+pub fn Dcel.num_directed_edges(dcel: Dcel) -> u64 {
+    dcel.edges.len() * 2u64
+}
+
+@inline
+pub fn Dcel.num_all_faces(dcel: Dcel) -> u64 {
+    dcel.faces.len()
+}
+
+@inline
+pub fn Dcel.num_inner_faces(dcel: Dcel) -> u64 {
+    dcel.faces.len() - 1u64
+}
+
+@inline
+pub fn Dcel.all_vertices_on_line(dcel: Dcel) -> bool {
+    dcel.faces.len() == 1u64
+}
+
+@inline
+pub fn Dcel.convex_hull_size(dcel: Dcel) -> u64 {
+    if dcel.all_vertices_on_line() {
+        dcel.num_directed_edges()
+    } else {
+        dcel.num_directed_edges() - dcel.num_inner_faces() * 3u64
+    }
+}
+
+@inline
+pub fn Dcel.vertex_pos(dcel: Dcel, v: VertexHandle) -> Point2 {
+    dcel.vertices[v.index()].pos
+}
+
+@inline
+pub fn Dcel.vertex_out_edge(dcel: Dcel, v: VertexHandle) -> Option<DirectedEdgeHandle> {
+    let raw: u32 = dcel.vertices[v.index()].out_edge
+    if raw == NO_HANDLE {
+        .None
+    } else {
+        .Some(DirectedEdgeHandle.new(raw))
+    }
+}
+
+@inline
+pub fn Dcel.set_vertex_pos(mut dcel: Dcel, v: VertexHandle, pos: Point2) {
+    let entry: VertexEntry = dcel.vertices[v.index()]
+    dcel.vertices[v.index()] = VertexEntry { pos: pos, out_edge: entry.out_edge }
+}
+
+@inline
+pub fn Dcel.set_vertex_out(mut dcel: Dcel, v: VertexHandle, out_edge: u32) {
+    let entry: VertexEntry = dcel.vertices[v.index()]
+    dcel.vertices[v.index()] = VertexEntry { pos: entry.pos, out_edge: out_edge }
+}
+
+@inline
+pub fn Dcel.he(dcel: Dcel, e: DirectedEdgeHandle) -> HalfEdgeEntry {
+    let entry: EdgeEntry = dcel.edges[(e.idx >> 1u32).to_u64()]
+    if (e.idx & 1u32) == 0u32 { entry.h0 } else { entry.h1 }
+}
+
+@inline
+pub fn Dcel.set_he(mut dcel: Dcel, e: DirectedEdgeHandle, h: HalfEdgeEntry) {
+    let u: u64 = (e.idx >> 1u32).to_u64()
+    let entry: EdgeEntry = dcel.edges[u]
+    if (e.idx & 1u32) == 0u32 {
+        dcel.edges[u] = EdgeEntry { h0: h, h1: entry.h1, is_constraint: entry.is_constraint }
+    } else {
+        dcel.edges[u] = EdgeEntry { h0: entry.h0, h1: h, is_constraint: entry.is_constraint }
+    }
+}
+
+@inline
+pub fn Dcel.set_he_next(mut dcel: Dcel, e: DirectedEdgeHandle, next_idx: u32) {
+    let h: HalfEdgeEntry = dcel.he(e)
+    dcel.set_he(e, HalfEdgeEntry { next: next_idx, prev: h.prev, face: h.face, origin: h.origin })
+}
+
+@inline
+pub fn Dcel.set_he_prev(mut dcel: Dcel, e: DirectedEdgeHandle, prev_idx: u32) {
+    let h: HalfEdgeEntry = dcel.he(e)
+    dcel.set_he(e, HalfEdgeEntry { next: h.next, prev: prev_idx, face: h.face, origin: h.origin })
+}
+
+@inline
+pub fn Dcel.set_he_face(mut dcel: Dcel, e: DirectedEdgeHandle, face_idx: u32) {
+    let h: HalfEdgeEntry = dcel.he(e)
+    dcel.set_he(e, HalfEdgeEntry { next: h.next, prev: h.prev, face: face_idx, origin: h.origin })
+}
+
+@inline
+pub fn Dcel.set_he_origin(mut dcel: Dcel, e: DirectedEdgeHandle, origin_idx: u32) {
+    let h: HalfEdgeEntry = dcel.he(e)
+    dcel.set_he(e, HalfEdgeEntry { next: h.next, prev: h.prev, face: h.face, origin: origin_idx })
+}
+
+@inline
+pub fn Dcel.is_constraint(dcel: Dcel, e: UndirectedEdgeHandle) -> bool {
+    dcel.edges[e.index()].is_constraint
+}
+
+@inline
+pub fn Dcel.set_constraint(mut dcel: Dcel, e: UndirectedEdgeHandle, flag: bool) {
+    let entry: EdgeEntry = dcel.edges[e.index()]
+    dcel.edges[e.index()] = EdgeEntry { h0: entry.h0, h1: entry.h1, is_constraint: flag }
+}
+
+@inline
+pub fn Dcel.face_edge(dcel: Dcel, f: FaceHandle) -> Option<DirectedEdgeHandle> {
+    let raw: u32 = dcel.faces[f.index()].adjacent_edge
+    if raw == NO_HANDLE { .None } else { .Some(DirectedEdgeHandle.new(raw)) }
+}
+
+@inline
+pub fn Dcel.set_face_edge(mut dcel: Dcel, f: FaceHandle, edge_idx: u32) {
+    dcel.faces[f.index()] = FaceEntry { adjacent_edge: edge_idx }
+}
+
+@inline
+pub fn Dcel.from(dcel: Dcel, e: DirectedEdgeHandle) -> VertexHandle {
+    VertexHandle.new(dcel.he(e).origin)
+}
+
+@inline
+pub fn Dcel.to(dcel: Dcel, e: DirectedEdgeHandle) -> VertexHandle {
+    VertexHandle.new(dcel.he(e.rev()).origin)
+}
+
+@inline
+pub fn Dcel.next(dcel: Dcel, e: DirectedEdgeHandle) -> DirectedEdgeHandle {
+    DirectedEdgeHandle.new(dcel.he(e).next)
+}
+
+@inline
+pub fn Dcel.prev(dcel: Dcel, e: DirectedEdgeHandle) -> DirectedEdgeHandle {
+    DirectedEdgeHandle.new(dcel.he(e).prev)
+}
+
+@inline
+pub fn Dcel.face_of(dcel: Dcel, e: DirectedEdgeHandle) -> FaceHandle {
+    FaceHandle.new(dcel.he(e).face)
+}
+
+@inline
+pub fn Dcel.cw(dcel: Dcel, e: DirectedEdgeHandle) -> DirectedEdgeHandle {
+    dcel.next(e.rev())
+}
+
+@inline
+pub fn Dcel.ccw(dcel: Dcel, e: DirectedEdgeHandle) -> DirectedEdgeHandle {
+    dcel.prev(e).rev()
+}
+
+@inline
+pub fn Dcel.is_outer_edge(dcel: Dcel, e: DirectedEdgeHandle) -> bool {
+    dcel.he(e).face == 0u32
+}
+
+@inline
+pub fn Dcel.is_part_of_convex_hull(dcel: Dcel, e: DirectedEdgeHandle) -> bool {
+    dcel.is_outer_edge(e) || dcel.is_outer_edge(e.rev())
+}
+
+@inline
+pub fn Dcel.opposite_vertex(dcel: Dcel, e: DirectedEdgeHandle) -> Option<VertexHandle> {
+    if dcel.is_outer_edge(e) {
+        .None
+    } else {
+        .Some(dcel.from(dcel.prev(e)))
+    }
+}
+
+@inline
+pub fn Dcel.opposite_position(dcel: Dcel, e: DirectedEdgeHandle) -> Option<Point2> {
+    if dcel.is_outer_edge(e) {
+        .None
+    } else {
+        .Some(dcel.vertex_pos(dcel.from(dcel.prev(e))))
+    }
+}
+
+@inline
+pub fn Dcel.edge_side_query(dcel: Dcel, e: DirectedEdgeHandle, q: Point2) -> LineSideInfo {
+    side_query(dcel.vertex_pos(dcel.from(e)), dcel.vertex_pos(dcel.to(e)), q)
+}
+
+@inline
+pub fn Dcel.edge_project(dcel: Dcel, e: DirectedEdgeHandle, q: Point2) -> PointProjection {
+    project_point(dcel.vertex_pos(dcel.from(e)), dcel.vertex_pos(dcel.to(e)), q)
+}
+
+/// Finds a directed edge from `from_v` to `to_v`, if one exists.
+pub fn Dcel.get_edge_from_neighbors(
+    dcel: Dcel,
+    from_v: VertexHandle,
+    to_v: VertexHandle,
+) -> Option<DirectedEdgeHandle> {
+    let start_opt: Option<DirectedEdgeHandle> = dcel.vertex_out_edge(from_v)
+    let .Some(start) = start_opt else { return .None }
+    let cur: DirectedEdgeHandle = start
+    while true {
+        if dcel.to(cur) == to_v {
+            return .Some(cur)
+        }
+        cur = dcel.ccw(cur)
+        if cur == start {
+            break
+        }
+    }
+    .None
+}
+
+/// Returns the three counterclockwise directed edges of an inner face.
+@inline
+pub fn Dcel.face_edges(dcel: Dcel, f: FaceHandle) -> [DirectedEdgeHandle; 3] {
+    let e1: DirectedEdgeHandle = DirectedEdgeHandle.new(dcel.faces[f.index()].adjacent_edge)
+    let e0: DirectedEdgeHandle = dcel.prev(e1)
+    let e2: DirectedEdgeHandle = dcel.next(e1)
+    [e0, e1, e2]
+}
+
+/// Returns the three counterclockwise vertex handles of an inner face.
+@inline
+pub fn Dcel.face_vertices(dcel: Dcel, f: FaceHandle) -> [VertexHandle; 3] {
+    let edges: [DirectedEdgeHandle; 3] = dcel.face_edges(f)
+    [dcel.from(edges[0u64]), dcel.from(edges[1u64]), dcel.from(edges[2u64])]
+}
+
+/// Returns the three counterclockwise vertex positions of an inner face.
+@inline
+pub fn Dcel.face_positions(dcel: Dcel, f: FaceHandle) -> [Point2; 3] {
+    let verts: [VertexHandle; 3] = dcel.face_vertices(f)
+    [dcel.vertex_pos(verts[0u64]), dcel.vertex_pos(verts[1u64]), dcel.vertex_pos(verts[2u64])]
+}
+
+/// Circumcircle `(center, radius_2)` of an inner face (zero-allocation).
+@inline
+pub fn Dcel.face_circumcircle(dcel: Dcel, f: FaceHandle) -> (Point2, f64) {
+    let pos: [Point2; 3] = dcel.face_positions(f)
+    circumcircle(pos[0u64], pos[1u64], pos[2u64])
+}
+
+/// Circumcenter of an inner face (zero-allocation).
+@inline
+pub fn Dcel.face_circumcenter(dcel: Dcel, f: FaceHandle) -> Point2 {
+    let pos: [Point2; 3] = dcel.face_positions(f)
+    circumcenter(pos[0u64], pos[1u64], pos[2u64])
+}
+
+/// Area of an inner face.
+@inline
+pub fn Dcel.face_area(dcel: Dcel, f: FaceHandle) -> f64 {
+    let pos: [Point2; 3] = dcel.face_positions(f)
+    triangle_area(pos[0u64], pos[1u64], pos[2u64])
+}
+
+/// Verifies all DCEL half-edge structural invariants and Euler's formula `V - E + F = 2`
+/// (for non-empty connected planar meshes). Returns `true` iff every invariant holds.
+pub fn Dcel.verify_topology(dcel: Dcel) -> bool {
+    let nv: u64 = dcel.num_vertices()
+    let ne: u64 = dcel.num_undirected_edges()
+    let nf: u64 = dcel.num_all_faces()
+    if nv <= 1u64 {
+        return nf == 1u64 && ne == 0u64 && dcel.faces[0u64].adjacent_edge == NO_HANDLE
+    }
+    // Euler's formula for connected planar graphs (including the outer face): V - E + F = 2
+    if nv + nf != ne + 2u64 {
+        return false
+    }
+    for fi in 0u64..nf {
+        let adj: u32 = dcel.faces[fi].adjacent_edge
+        if adj == NO_HANDLE {
+            return false
+        }
+        if dcel.face_of(DirectedEdgeHandle.new(adj)).index() != fi {
+            return false
+        }
+    }
+    for vi in 0u64..nv {
+        let out: u32 = dcel.vertices[vi].out_edge
+        if out == NO_HANDLE {
+            return false
+        }
+        if dcel.from(DirectedEdgeHandle.new(out)).index() != vi {
+            return false
+        }
+    }
+    for ui in 0u64..ne {
+        let e: DirectedEdgeHandle = DirectedEdgeHandle.new_normalized(ui.to_u32())
+        let r: DirectedEdgeHandle = e.rev()
+        if dcel.prev(dcel.next(e)) != e || dcel.next(dcel.prev(e)) != e {
+            return false
+        }
+        if dcel.prev(dcel.next(r)) != r || dcel.next(dcel.prev(r)) != r {
+            return false
+        }
+        if dcel.from(e) == dcel.to(e) {
+            return false
+        }
+        if nf > 1u64 && dcel.face_of(e) == dcel.face_of(r) {
+            return false
+        }
+        if !dcel.is_outer_edge(e) {
+            if dcel.next(dcel.next(dcel.next(e))) != e {
+                return false
+            }
+        }
+        if !dcel.is_outer_edge(r) {
+            if dcel.next(dcel.next(dcel.next(r))) != r {
+                return false
+            }
+        }
+        if dcel.ccw(dcel.cw(e)) != e || dcel.cw(dcel.ccw(e)) != e {
+            return false
+        }
+        if dcel.from(dcel.cw(e)) != dcel.from(e) || dcel.from(dcel.ccw(e)) != dcel.from(e) {
+            return false
+        }
+    }
+    true
+}
