@@ -1,0 +1,33 @@
+# spade (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep 2D Delaunay triangulation, CDT, Voronoi dual, Shewchuk exact orient2d/incircle predicates & Sibson natural-neighbor interpolation: flat DCEL, @budget(max_heap_allocs: 0) & spade 2.15.1 parity
+
+- Version: v0.1.0
+- Package name: spade
+- Install: `blood pkg add github:Blood-Libs/spade@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Geospatial & Geometry
+- Repository: https://github.com/Blood-Libs/spade
+- Docs: https://blood-libs.github.io/spade/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.671 ms vs Rust 0.749 ms (0.45x Rust/Blood)
+- WASM32: Blood 1.839 ms vs Rust 0.946 ms
+- Native ELF: Blood 213.0 KiB vs Rust 470.1 KiB (-55%)
+- Peak RSS: Blood 2172 KiB vs Rust 2436 KiB (-11%)
+
+## Modules (12 source files, 5561 LOC, 51 pub fn)
+- `cdt.blood` (609 LOC, 0 pub fn, 1 pub types)
+- `dcel.blood` (401 LOC, 0 pub fn, 5 pub types)
+- `dcel_ops.blood` (403 LOC, 10 pub fn, 1 pub types)
+- `dcel_remove.blood` (287 LOC, 7 pub fn, 0 pub types)
+- `delaunay.blood` (344 LOC, 0 pub fn, 1 pub types)
+- `incircle.blood` (406 LOC, 12 pub fn, 0 pub types)
+- `interpolation.blood` (391 LOC, 2 pub fn, 1 pub types)
+- `locate.blood` (436 LOC, 6 pub fn, 3 pub types)
+- `robust.blood` (357 LOC, 1 pub fn, 0 pub types)
+- `triangulate_core.blood` (427 LOC, 8 pub fn, 0 pub types)
+- `types.blood` (369 LOC, 4 pub fn, 15 pub types)
+- `voronoi.blood` (247 LOC, 1 pub fn, 3 pub types)
